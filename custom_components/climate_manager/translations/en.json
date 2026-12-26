@@ -1,0 +1,11 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Set up Climate Manager",
+        "description": "Start in Monitor Only. Configure your equipment, profiles, policies and sensors in the Climate Manager sidebar. No HVAC commands are sent until you explicitly enable management."
+      }
+    },
+    "abort": {"already_configured": "Climate Manager is already configured."}
+  }
+}

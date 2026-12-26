@@ -1,0 +1,189 @@
+get_heads:
+  name: Find heads
+  description: Returns configured climate heads, with optional filters and entity IDs.
+  fields:
+    profile:
+      name: Climate profile (ID or name)
+      selector:
+        text:
+    floor:
+      name: Floor
+      selector:
+        text:
+    pump:
+      name: Heat pump (ID or name)
+      selector:
+        text:
+    enabled:
+      name: Management enabled
+      selector:
+        boolean:
+    hvac_mode:
+      name: HVAC mode
+      selector:
+        select:
+          options: [heat, cool, off, dry, fan_only, auto, heat_cool]
+get_head:
+  name: Get head
+  description: Returns a head configuration, climate profile and current status.
+  fields:
+    entity_id:
+      required: true
+      selector:
+        entity:
+          filter:
+            domain: climate
+get_heat_pumps:
+  name: List heat pumps
+  description: Returns configured heat pumps and associated heads.
+get_heat_pump:
+  name: Get heat pump
+  description: Returns the heat pump group and observed mode.
+  fields:
+    pump:
+      required: true
+      selector:
+        text:
+get_profiles:
+  name: List climate profiles
+  description: Returns climate profile configurations.
+get_floors:
+  name: List floors
+  description: Returns floor names associated with the configured equipment.
+get_policy:
+  name: Get current policy
+  description: Returns the most recent evaluated policy decision for a head.
+  fields:
+    entity_id:
+      required: true
+      selector:
+        entity:
+          filter:
+            domain: climate
+get_special_schedules:
+  name: List Special Schedules
+  description: Returns schedules and their activation/expiry status.
+get_health:
+  name: Climate health
+  description: Returns observed sensor health issues, conflicts and storage status.
+simulate_policy:
+  name: Simulate policy
+  description: Evaluate hypothetical conditions; never sends a command.
+  fields:
+    entity_id:
+      selector:
+        entity:
+          filter:
+            domain: climate
+    home_state:
+      selector:
+        select:
+          options: [active, standby, hibernate]
+    hvac_mode:
+      selector:
+        select:
+          options: [heat, cool, off]
+    datetime:
+      description: Optional ISO 8601 timestamp.
+      selector:
+        text:
+    occupied:
+      selector:
+        boolean:
+set_home_state:
+  name: Set Home State
+  description: Set the local home state, or the mapped input_select in Managed mode.
+  fields:
+    home_state:
+      required: true
+      selector:
+        select:
+          options: [active, standby, hibernate]
+activate_special_schedule:
+  name: Activate Special Schedule
+  description: Activate a configured schedule by stable identifier; optionally set duration or absolute Unix start/end seconds.
+  fields:
+    special_id:
+      required: true
+      selector:
+        text:
+    duration_minutes:
+      description: Omit to use configured default; 0 means indefinite.
+      selector:
+        number:
+          min: 0
+          max: 525600
+          mode: box
+    start:
+      description: Optional Unix timestamp in seconds.
+      selector:
+        number:
+          min: 0
+          max: 4102444800
+          mode: box
+    end:
+      description: Optional Unix timestamp in seconds.
+      selector:
+        number:
+          min: 0
+          max: 4102444800
+          mode: box
+deactivate_special_schedule:
+  name: Deactivate Special Schedule
+  description: Remove the schedule activation, preserving configuration.
+  fields:
+    special_id:
+      required: true
+      selector:
+        text:
+set_manual_override:
+  name: Set manual override
+  description: Set an Active-only override in Fahrenheit. Does not change mode or power.
+  fields:
+    entity_id:
+      required: true
+      selector:
+        entity:
+          filter:
+            domain: climate
+    temperature_f:
+      required: true
+      selector:
+        number:
+          min: 45
+          max: 95
+          step: 0.5
+          unit_of_measurement: "°F"
+          mode: box
+    duration_minutes:
+      selector:
+        number:
+          min: 0
+          max: 10080
+          mode: box
+    next_schedule:
+      selector:
+        boolean:
+clear_manual_override:
+  name: Resume schedule
+  description: Clear an override and re-evaluate the normal policy.
+  fields:
+    entity_id:
+      required: true
+      selector:
+        entity:
+          filter:
+            domain: climate
+schedule_homecoming:
+  name: Schedule Homecoming
+  description: Set the future recovery start in Unix seconds, or omit to cancel. Transition occurs only in Managed mode.
+  fields:
+    start:
+      selector:
+        number:
+          min: 0
+          max: 4102444800
+          mode: box
+reconcile:
+  name: Reconcile
+  description: Explicitly clear command-failure holds and evaluate policy again.
