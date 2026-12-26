@@ -38,7 +38,7 @@ def result_error(connection,msg,exc):
     _LOGGER.debug("Climate Manager request rejected: %s",exc)
     connection.send_error(msg["id"],"invalid_request",str(exc))
 
-def current_view(c):
+def current_view(c,include_inventory=True):
     pumps=[]
     for p in c.config["pumps"]:
         attached=[h for h in c.config["heads"] if h.get("pump")==p["id"]]
@@ -53,10 +53,12 @@ def current_view(c):
             if action=="cooling":active_modes.add("cool")
         pumps.append({**p,"heads":[h["id"] for h in attached],"conflict":bool(heat and cool),
           "observed_mode":next(iter(active_modes)) if len(active_modes)==1 else "unknown",
-          "power_w":c.power(p.get("power_entity")),"energy_kwh":c.energy(p.get("energy_entity"))})
-    return {"version":VERSION,"config":c.config,"runtime":c.runtime,"status":c.status,"pumps":pumps,
-            "home_state":c.home_state(),"inventory":c.inventory(),"discovery":c.discovery,
+          "power_w":c.power(p.get("power_entity")),"energy_kwh":c.energy(p.get("energy_entity")),**c.outdoor(p)})
+    view={"version":VERSION,"config":c.config,"runtime":c.runtime,"status":c.status,"pumps":pumps,
+            "home_state":c.home_state(),"discovery":c.discovery,"save_duration_ms":c.save_duration_ms,
             "storage":c.storage_status,"history": [{"revision":x["config"]["revision"],"saved_at":x["saved_at"]} for x in c.versions]}
+    if include_inventory:view["inventory"]=c.inventory()
+    return view
 
 def query(c,name,data):
     cfg=c.config
@@ -71,14 +73,14 @@ def query(c,name,data):
                 if key=="pump":
                     p=next((x for x in cfg["pumps"] if v in (x["id"],x["name"])),None)
                     v=p["id"] if p else v
-                hs=[h for h in hs if h.get(key)==v]
+                hs=[h for h in hs if (c.head_floor(h) if key=="floor" else h.get(key))==v]
         if "hvac_mode" in data:hs=[h for h in hs if c.val(h["entity_id"])==data["hvac_mode"]]
         return {"count":len(hs),"entity_ids":[h["entity_id"] for h in hs],"heads":hs}
     if name=="get_head":
         h=c.find_head(data.get("entity_id") or data.get("head"))
         if not h:raise ValueError("Unknown head")
         p=by_id(cfg["profiles"],h["profile"])
-        return {**h,"profile_id":h["profile"],"profile":p["name"],"status":c.status.get(h["id"],{})}
+        return {**h,"effective_floor":c.head_floor(h),"profile_id":h["profile"],"profile":p["name"],"status":c.status.get(h["id"],{})}
     if name=="get_heat_pumps":return {"pumps":current_view(c)["pumps"]}
     if name=="get_heat_pump":
         p=next((x for x in current_view(c)["pumps"] if data.get("pump") in (x["id"],x["name"])),None)
@@ -86,7 +88,7 @@ def query(c,name,data):
         return p
     if name=="get_profiles":return {"profiles":cfg["profiles"]}
     if name=="get_floors":
-        return {"floors":sorted({h.get("floor") for h in cfg["heads"] if h.get("floor")}|{f for p in cfg["pumps"] for f in p.get("floors",[])})}
+        return {"floors":sorted({c.head_floor(h) for h in cfg["heads"] if c.head_floor(h)}|{f for p in cfg["pumps"] for f in p.get("floors",[])})}
     if name=="get_policy":
         h=c.find_head(data.get("entity_id") or data.get("head"))
         if not h:raise ValueError("Unknown head")
@@ -144,11 +146,11 @@ async def control(c,name,data):
     await c.tick()
     return {"ok":True}
 
-@websocket_api.websocket_command({vol.Required("type"):DOMAIN+"/get"})
+@websocket_api.websocket_command({vol.Required("type"):DOMAIN+"/get",vol.Optional("inventory",default=True):bool})
 @websocket_api.async_response
 async def ws_get(hass,connection,msg):
     if not check_ws(connection,msg):return
-    try:connection.send_result(msg["id"],current_view(controller(hass)))
+    try:connection.send_result(msg["id"],current_view(controller(hass),msg["inventory"]))
     except Exception as exc:result_error(connection,msg,exc)
 
 @websocket_api.websocket_command({vol.Required("type"):DOMAIN+"/save",vol.Required("config"):dict,vol.Required("revision"):int})
@@ -179,7 +181,19 @@ async def ws_control(hass,connection,msg):
 async def ws_rediscover(hass,connection,msg):
     if not check_ws(connection,msg):return
     try:
-        c=controller(hass);c.refresh_discovery();connection.send_result(msg["id"],current_view(c))
+        c=controller(hass);c.refresh_discovery(force=True);connection.send_result(msg["id"],current_view(c))
+    except Exception as exc:result_error(connection,msg,exc)
+
+@websocket_api.websocket_command({vol.Required("type"):DOMAIN+"/energy_overview"})
+@websocket_api.async_response
+async def ws_energy_overview(hass,connection,msg):
+    if not check_ws(connection,msg):return
+    try:
+        c=controller(hass)
+        now=dt_util.now();midnight=now.replace(hour=0,minute=0,second=0,microsecond=0)
+        ids=[p["id"] for p in c.config["pumps"]]
+        result=await hass.async_add_executor_job(c.telemetry.energy_overview,ids,midnight.timestamp(),now.timestamp())
+        connection.send_result(msg["id"],result)
     except Exception as exc:result_error(connection,msg,exc)
 
 @websocket_api.websocket_command({vol.Required("type"):DOMAIN+"/history",vol.Optional("days",default=7):vol.All(int,vol.Range(min=1,max=90))})
@@ -215,7 +229,7 @@ async def ws_restore(hass,connection,msg):
 
 async def async_setup(hass,config):
     hass.data.setdefault(DOMAIN,{})
-    for fn in (ws_get,ws_save,ws_query,ws_control,ws_rediscover,ws_history,ws_export,ws_restore):
+    for fn in (ws_get,ws_save,ws_query,ws_control,ws_rediscover,ws_energy_overview,ws_history,ws_export,ws_restore):
         websocket_api.async_register_command(hass,fn)
 
     schemas={

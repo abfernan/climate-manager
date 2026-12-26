@@ -25,6 +25,12 @@ class TelemetryTests(unittest.TestCase):
         with sqlite3.connect(self.db.path) as db:
             agg=json.loads(db.execute("SELECT data FROM hourly").fetchone()[0])
         self.assertEqual(agg["sample_count"],1)
+    def test_energy_overview_does_not_fill_gaps(self):
+        self.sample(self.now-300,100);self.sample(self.now,100.12)
+        r=self.db.energy_overview(["a"],self.now-600,self.now)
+        self.assertEqual([p["power_w"] for p in r["points"]],[None,1000,1000])
+        self.assertAlmostEqual(r["energy_kwh"],.12);self.assertEqual(r["known_intervals"],1)
+        self.assertTrue(all(p["power_w"] is None for p in self.db.energy_overview(["a","b"],self.now-600,self.now)["points"]))
     def test_export(self):
         self.sample(self.now,100)
         self.db.append(self.now,1,[],[(self.now,"binary_sensor.presence",{"state":"on","device_class":"presence"})],[],self.settings)

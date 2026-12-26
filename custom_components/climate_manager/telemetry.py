@@ -82,6 +82,31 @@ class Telemetry:
             return {"bytes":self.size(),"error":None}
         finally: db.close()
 
+    def energy_overview(self, pump_ids, start, now):
+        """Actual five-minute samples; no interpolation, missing values stay null."""
+        if not pump_ids:return {"points":[],"energy_kwh":None,"known_intervals":0,"expected_intervals":0}
+        db=self.connect()
+        try:
+            ids=set(pump_ids);buckets={};energy=0.0;known=0
+            first=int(start)//300*300;last=int(now)//300*300
+            for ts,ident,raw in db.execute("SELECT ts,id,data FROM samples WHERE kind='pump' AND ts>=? AND ts<=? ORDER BY ts",(first,last)):
+                if ident not in ids:continue
+                x=json.loads(raw);b=buckets.setdefault(ts,{})
+                b[ident]=x.get("power_w")
+                # Counter delta ending at midnight belongs to the preceding day.
+                delta=x.get("interval_kwh")
+                if ts>start and isinstance(delta,(int,float)) and delta>=0:
+                    known+=1;energy+=delta
+            points=[]
+            for ts in range(first,last+1,300):
+                readings=buckets.get(ts,{})
+                values=[readings.get(i) for i in ids]
+                valid=[v for v in values if isinstance(v,(int,float))]
+                points.append({"ts":ts,"power_w":sum(valid) if len(valid)==len(ids) else None,"reporting":len(valid)})
+            return {"points":points,"energy_kwh":round(energy,3) if known else None,"known_intervals":known,
+                    "expected_intervals":max(0,(last-first)//300)*len(ids)}
+        finally: db.close()
+
     def history(self,days=1,limit=200):
         db=self.connect()
         try:

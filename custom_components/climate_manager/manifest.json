@@ -1,7 +1,7 @@
 {
   "domain": "climate_manager",
   "name": "Climate Manager",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "config_flow": true,
   "dependencies": [
     "frontend",
@@ -9,7 +9,9 @@
     "websocket_api"
   ],
   "documentation": "https://github.com/abfernan/climate-manager",
-  "codeowners": ["@abfernan"],
+  "codeowners": [
+    "@abfernan"
+  ],
   "iot_class": "local_push",
   "integration_type": "service",
   "requirements": [],

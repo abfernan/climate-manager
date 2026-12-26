@@ -57,7 +57,7 @@ def default_config():
             "default_minutes":duration,"heat":dict(zip(ids[:4],h)),"cool":dict(zip(ids[:4],c))})
     return {"schema":SCHEMA,"revision":0,"operating_mode":"monitor",
             "home_state":"active","home_state_entity":"","home_options":{"active":"Active","standby":"Standby","hibernate":"Hibernate"},
-            "sidebar_title":"Climate Manager","sidebar_icon":"mdi:thermometer-auto",
+            "sidebar_title":"Climate Manager","sidebar_icon":"mdi:thermometer-auto","appearance":"ha",
             "periods":deepcopy(PERIODS),"profiles":profiles,"specials":specials,
             "pumps":[],"heads":[],"weather_entity":"","environment_entities":[],"erv_entities":[],
             "settings":deepcopy(SETTINGS)}
@@ -195,6 +195,7 @@ def validate_settings(s,partial=False):
 
 def validate_config(c):
     if not isinstance(c,dict) or c.get("schema")!=SCHEMA:raise ValueError("Unsupported configuration schema")
+    if c.get("appearance","ha") not in ("ha","light","dark"):raise ValueError("Invalid appearance")
     if c.get("operating_mode") not in ("monitor","paused","managed"):raise ValueError("Invalid controller mode")
     if c.get("home_state") not in ("active","standby","hibernate"):raise ValueError("Invalid Home State")
     if set(c["home_options"])!={"active","standby","hibernate"} or len(set(c["home_options"].values()))!=3:raise ValueError("Home State option mappings must be distinct")

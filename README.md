@@ -2,11 +2,11 @@
 
 A local, configurable control and analytics layer for multi-zone heat pump systems. It works with existing Home Assistant climate entities and temperature sensor mappings; it does not replace ESPHome or change its firmware.
 
-**Version 0.1.0 is a commissioning pilot.** The initial operating mode is Monitor Only, and all imported/new head units start disabled unless explicitly enabled. The release is not yet tested on a live Home Assistant installation. Use it to observe and validate policies before allowing setpoint writes. It is not equipment protection, a freeze-protection system, or a replacement for manufacturer controls.
+**Version 0.2.0 is a commissioning pilot and a configuration UX/reliability update.** The initial operating mode is Monitor Only, and all imported/new head units start disabled unless explicitly enabled. The release is not yet tested on a live Home Assistant installation. Use it to observe and validate policies before allowing setpoint writes. It is not equipment protection, a freeze-protection system, or a replacement for manufacturer controls.
 
 ## Install with HACS
 
-The repository owner should publish the root of this project to a **public** GitHub repository, then create a tag/release named `v0.1.0`. Do not publish your household configuration, exported histories, database files, tokens or Home Assistant backups.
+The repository owner should publish the root of this project to a **public** GitHub repository, then create a tag/release named `v0.2.0`. Do not publish your household configuration, exported histories, database files, tokens or Home Assistant backups.
 
 ### First publish (Git and GitHub CLI)
 
@@ -17,9 +17,9 @@ gh auth login
 python prepare_repository.py GITHUB_USERNAME
 git init -b main
 git add .
-git commit -m "Climate Manager 0.1.0"
+git commit -m "Climate Manager 0.2.0"
 gh repo create GITHUB_USERNAME/climate-manager --public --source=. --remote=origin --push
-gh release create v0.1.0 --title "Climate Manager 0.1.0" --notes-file CHANGELOG.md
+gh release create v0.2.0 --title "Climate Manager 0.2.0" --notes-file CHANGELOG.md
 ```
 
 The metadata preparation script only edits the manifest's documentation, issue tracker and code owner. It never logs in or uploads. Review the repository and select a license before public redistribution. Alternatively create an empty repository at https://github.com/new and upload the extracted contents while preserving the directory structure, then create a release using GitHub's Releases page. HACS requires the component to be in `custom_components/climate_manager/`, not nested one level deeper.
@@ -28,12 +28,24 @@ The metadata preparation script only edits the manifest's documentation, issue t
 
 1. Open HACS, use the upper-right menu > Custom repositories.
 2. Paste the GitHub repository URL, choose Integration, Add.
-3. Find Climate Manager and download version 0.1.0.
+3. Find Climate Manager and download version 0.2.0.
 4. Restart Home Assistant.
 5. Settings > Devices & services > Add integration > Climate Manager.
 6. Open **Climate Manager** in the Home Assistant sidebar (administrator only). If not visible, refresh your browser.
 
 HACS reference: https://hacs.xyz/docs/faq/custom_repositories/ and https://hacs.xyz/docs/publish/integration/
+
+### Upgrade from 0.1.x
+
+Before updating, download a private configuration backup and make a normal Home Assistant backup. Upload the new repository contents to your existing GitHub repository without removing its license; create release `v0.2.0`. Install the update through HACS and restart Home Assistant. Reload the browser. This release uses the same configuration schema and storage paths: do not delete or recreate the integration, and do not re-import the policy unless restoring a backup.
+
+- **Equipment → Head assignments** shows individual and bulk assignment. Save, then check the Overview's connected-head counts. Missing physical associations are deliberately not guessed.
+- Expand an indoor head to see room-specific approved presence sources, additional coverings and opening sensors. The room comes from Home Assistant, or use the room override. Existing selections remain visible for review. Floor names are discovered from HA unless overridden.
+- An optional outdoor temperature override takes precedence; otherwise the integration looks for fresh built-in outdoor sensors belonging to assigned heads, then a configured weather entity. The Overview shows source and age. No fresh reading is displayed as unknown.
+- **Settings → General → Appearance** defaults to Follow Home Assistant. Light and Dark are optional and saved with the configuration. Controller settings are grouped with searchable help. Environment and ERV lists use searchable selectors with explicit Add.
+- **Data & History → Import configuration** offers Merge (keep existing matching records, import compatible missing records and additional telemetry entities) or Replace (replace the draft). Both are previewed and use Monitor Only; Save changes is still required. A merge does not overwrite your existing mappings or settings.
+- Energy today shows sampled total heat-pump power, actual cumulative-meter differences, known interval coverage, and gaps. It is not an estimate of per-room energy.
+- Background polling no longer replaces configuration drafts. The save response includes revision, assigned count, and server-side elapsed time. No measured performance claim is made for a live HA installation.
 
 ## Commissioning
 
@@ -95,6 +107,7 @@ Controls: `set_home_state`, `activate_special_schedule`, `deactivate_special_sch
 python -m unittest discover -s tests -v
 python -m compileall -q custom_components
 node --check custom_components/climate_manager/frontend/panel.js
+node tests/test_panel.mjs
 ```
 
-These checks cover the standalone policy and storage logic and source syntax, not the running HA integration, HACS installation, or actual equipment.
+These checks cover standalone policy, equipment discovery, storage, source syntax and frontend draft/save callback regression logic using a minimal DOM adapter. Optional browser smoke test: install Playwright and Chromium, then run `python tests/frontend_smoke.py` (set CHROMIUM_PATH to a custom executable if needed). Visual rendering and live HA/HACS/equipment acceptance remain pending.

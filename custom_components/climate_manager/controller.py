@@ -15,6 +15,7 @@ from .const import DOMAIN, SCHEMA, VERSION
 from .policy import (default_config, validate_config, resolve, ramp_plan, equipment_target, effective_settings,
                      number, to_f, from_f, by_id, next_boundary, assert_temp)
 from .telemetry import Telemetry
+from .equipment import members, effective_area, effective_floor, room_candidates, outdoor_candidates, select_outdoor
 
 _LOGGER=logging.getLogger(__name__)
 
@@ -43,6 +44,9 @@ class Controller:
         self.started=time.time()
         self.last_discovery=0
         self.discovery={}
+        self._inventory_cache=[];self._inventory_stamp=0
+        self._inventory_lookup={}
+        self.save_duration_ms=None
         self.unsub=[]
         self.closed=False
 
@@ -71,26 +75,27 @@ class Controller:
         self.dirty=False
 
     async def change_config(self,new,revision):
+        requested=time.monotonic()
         async with self.lock:
             if revision!=self.config["revision"]:raise ValueError("Configuration changed elsewhere. Reload before saving.")
             new=deepcopy(new);validate_config(new)
-            # Reservations: later-stage controls cannot silently become active.
             if new["settings"]["adaptive_recovery_enabled"] or new["settings"]["demand_management_enabled"]:
                 raise ValueError("Adaptive recovery and demand management are not implemented in this release")
             old=self.config
             new["revision"]=old["revision"]+1
             versions=(self.versions+[{"saved_at":time.time(),"config":deepcopy(old)}])[-30:]
-            await self.store.async_save({"config":new,"runtime":self.runtime,"versions":versions})
-            self.config=new;self.versions=versions
             ids={h["id"] for h in new["heads"]}
-            for k in ("overrides","ramps"):
-                self.runtime[k]={i:v for i,v in self.runtime[k].items() if i in ids}
-            self.runtime["specials"]={i:v for i,v in self.runtime["specials"].items() if by_id(new["specials"],i)}
-            self.started=time.time() # new startup grace after every config commit
+            runtime=deepcopy(self.runtime)
+            runtime["overrides"]={i:v for i,v in runtime["overrides"].items() if i in ids}
+            runtime["ramps"]={}
+            runtime["specials"]={i:v for i,v in runtime["specials"].items() if by_id(new["specials"],i)}
+            # Persist the complete transaction once, before changing live state.
+            await self.store.async_save({"config":new,"runtime":runtime,"versions":versions})
+            self.config=new;self.versions=versions;self.runtime=runtime;self.dirty=False
+            self.started=time.time()
             self.pending.clear();self.observed.clear();self.blocked.clear()
-            self.runtime["ramps"].clear() # re-anchor safely under updated policy
             self.refresh_discovery()
-            await self.save()
+            self.save_duration_ms=round((time.monotonic()-requested)*1000)
             return self.config
 
     def find_head(self,ident):
@@ -139,37 +144,65 @@ class Controller:
                     return n,"internal",a
         return None,"unavailable",age
 
-    def inventory(self):
+    def inventory(self,force=False):
+        # Registry metadata is not live telemetry. Cache it for frequent status requests.
+        now=time.monotonic()
+        if not force and self._inventory_stamp and now-self._inventory_stamp<60:
+            return self._inventory_cache
         reg=er.async_get(self.hass);devices=dr.async_get(self.hass);areas=ar.async_get(self.hass)
+        try:
+            from homeassistant.helpers import floor_registry
+            floors=floor_registry.async_get(self.hass)
+        except (ImportError,AttributeError):
+            floors=None
         out=[]
         for s in self.hass.states.async_all():
             e=reg.async_get(s.entity_id)
             dev=devices.async_get(e.device_id) if e and e.device_id else None
             aid=(e.area_id if e else None) or (dev.area_id if dev else None)
             area=areas.async_get_area(aid) if aid else None
+            fid=getattr(area,"floor_id",None)
+            floor=getattr(floors,"async_get_floor",lambda _:None)(fid) if floors and fid else None
             out.append({"entity_id":s.entity_id,"name":s.name,"domain":s.domain,
                         "area_id":aid,"area":area.name if area else "",
-                        "floor_id":getattr(area,"floor_id",None),"device_id":e.device_id if e else None,
+                        "floor_id":fid,"floor_name":getattr(floor,"name",""),"device_id":e.device_id if e else None,
                         "device_class":s.attributes.get("device_class"),"unit":s.attributes.get("unit_of_measurement")})
+        self._inventory_cache=out;self._inventory_lookup={e["entity_id"]:e for e in out};self._inventory_stamp=now
         return out
 
-    def refresh_discovery(self):
-        inv=self.inventory();lookup={x["entity_id"]:x for x in inv}
+    def head_floor(self,h):
+        self.inventory()
+        return effective_floor(h,self._inventory_lookup)
+
+    def outdoor(self,p):
+        self.inventory()
+        stale=self.config["settings"]["stale_minutes"]
+        def reader(entity,kind):
+            s=self.state(entity)
+            if not s or s.state in ("unknown","unavailable"):return None,None
+            stamp=getattr(s,"last_reported",None) or s.last_updated
+            age=max(0,time.time()-stamp.timestamp())/60
+            if kind=="weather":
+                f=to_f(s.attributes.get("temperature"),s.attributes.get("temperature_unit"))
+            else:
+                f=to_f(s.state,s.attributes.get("unit_of_measurement"))
+            return (f if f is not None and -70<=f<=150 and age<=stale else None),age
+        return select_outdoor(outdoor_candidates(self.config,p,self._inventory_lookup),reader)
+
+    def refresh_discovery(self,force=False):
+        inv=self.inventory(force=force);lookup=self._inventory_lookup
         tracked=set();d={}
+        # Build area indices once, then resolve only the assigned room.
+        by_area={}
+        for e in inv:
+            if e.get("area_id"):by_area.setdefault(e["area_id"],{})[e["entity_id"]]=e
         for h in self.config["heads"]:
             item=lookup.get(h["entity_id"],{})
-            area=h.get("area_id") or item.get("area_id")
-            found={"area_id":area,"floor_id":item.get("floor_id"),"area":item.get("area",""),
-                   "cover_entities":[],"occupancy_entities":[],"opening_entities":[]}
-            if area:
-                for e in inv:
-                    if e["area_id"]!=area:continue
-                    if e["domain"]=="cover" and e["device_class"] in ("blind","shade","curtain","shutter","awning","window"):
-                        found["cover_entities"].append(e["entity_id"])
-                    if e["domain"]=="binary_sensor" and e["device_class"] in ("occupancy","presence","motion"):
-                        found["occupancy_entities"].append(e["entity_id"])
-                    if e["domain"]=="binary_sensor" and e["device_class"] in ("window","door","opening"):
-                        found["opening_entities"].append(e["entity_id"])
+            area=effective_area(h,lookup)
+            room=by_area.get(area,{})
+            area_name=next((e["area"] for e in room.values() if e.get("area")),"")
+            found={"area_id":area,"floor_id":item.get("floor_id"),"floor":effective_floor(h,lookup),"area":area_name,
+                   **room_candidates(h,{**room,h["entity_id"]:item} if item else room)}
             d[h["id"]]=found
             tracked.add(h["entity_id"])
             for k in ("temperature_entity","humidity_entity","internal_entity","standby_entity","defrost_entity","preheat_entity"):
@@ -262,7 +295,7 @@ class Controller:
 
     async def _tick(self):
         now=time.time();self.last_eval=now;cfg=self.config;settings=cfg["settings"];dt=dt_util.now()
-        if now-self.last_discovery>=settings["discovery_hours"]*3600:self.refresh_discovery()
+        if now-self.last_discovery>=settings["discovery_hours"]*3600:self.refresh_discovery(force=True)
         home=self.home_state();self.expire(now,home)
         hc=self.runtime.get("homecoming")
         may_write=cfg["operating_mode"]=="managed" and now-self.started>=settings["startup_grace_seconds"]
@@ -390,7 +423,7 @@ class Controller:
         self.last_bucket=bucket;samples=[]
         for h in self.config["heads"]:
             st=self.status.get(h["id"],{});discover=self.discovery.get(h["id"],{})
-            v={**st,"floor":h.get("floor"),"pump":h.get("pump"),"sampled_at":now,
+            v={**st,"floor":self.head_floor(h),"pump":h.get("pump"),"sampled_at":now,
                 "humidity":number(self.val(self.actual_sensor(h,"humidity_entity")))}
             if settings["occupancy_telemetry"]:
                 v["occupancy_entities"]={e:self.entity_snapshot(e) for e in set(h.get("occupancy_entities",[])+discover.get("occupancy_entities",[]))}
@@ -403,9 +436,8 @@ class Controller:
             samples.append(("head",h["id"],v))
         if settings["energy_telemetry"]:
             for p in self.config["pumps"]:
-                s=self.state(p.get("outdoor_entity"))
                 samples.append(("pump",p["id"],{"power_w":self.power(p.get("power_entity")),"energy_kwh":self.energy(p.get("energy_entity")),
-                    "outdoor_f":to_f(s.state,s.attributes.get("unit_of_measurement")) if s else None,"sampled_at":now}))
+                    **self.outdoor(p),"sampled_at":now}))
         if settings["weather_telemetry"]:
             s=self.state(self.config.get("weather_entity"));weather={}
             if s:
