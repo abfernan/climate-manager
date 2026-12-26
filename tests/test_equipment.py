@@ -38,3 +38,19 @@ class EquipmentTests(unittest.TestCase):
         r=m.select_outdoor(c,lambda e,k:(38,7) if k=="weather" else (None,None))
         self.assertEqual(r["outdoor_source_kind"],"weather")
         self.assertIsNone(m.select_outdoor(c,lambda e,k:(None,None))["outdoor_f"])
+
+    def test_indoor_statistics_even(self):
+        r=m.indoor_statistics([64,68,70,76])
+        self.assertEqual(r,{"indoor_avg_f":69.5,"indoor_median_f":69.0,"indoor_valid_count":4,"indoor_head_count":4})
+    def test_indoor_statistics_missing_and_odd(self):
+        r=m.indoor_statistics([65,None,72,81,float("nan"),True,float("inf")])
+        self.assertAlmostEqual(r["indoor_avg_f"],218/3)
+        self.assertEqual(r["indoor_median_f"],72)
+        self.assertEqual(r["indoor_valid_count"],3)
+        self.assertEqual(r["indoor_head_count"],7)
+    def test_indoor_statistics_empty(self):
+        for readings in ([],[None,None]):
+            r=m.indoor_statistics(readings)
+            self.assertIsNone(r["indoor_avg_f"]);self.assertIsNone(r["indoor_median_f"])
+            self.assertEqual(r["indoor_valid_count"],0)
+            self.assertEqual(r["indoor_head_count"],len(readings))

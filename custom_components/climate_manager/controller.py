@@ -418,12 +418,17 @@ class Controller:
         settings=self.config["settings"]
         if not settings["telemetry_enabled"]:
             self.events.clear();self.decisions.clear();return
+        # Timestamp the actual collection rather than the earlier policy evaluation.
+        now=time.time()
         bucket=int(now)//300*300
         if bucket==self.last_bucket:return
         self.last_bucket=bucket;samples=[]
         for h in self.config["heads"]:
             st=self.status.get(h["id"],{});discover=self.discovery.get(h["id"],{})
+            state=self.state(h["entity_id"])
             v={**st,"floor":self.head_floor(h),"pump":h.get("pump"),"sampled_at":now,
+                "entity_id":h["entity_id"],"mode":state.state if state else "unavailable",
+                "hvac_action":state.attributes.get("hvac_action") if state else None,
                 "humidity":number(self.val(self.actual_sensor(h,"humidity_entity")))}
             if settings["occupancy_telemetry"]:
                 v["occupancy_entities"]={e:self.entity_snapshot(e) for e in set(h.get("occupancy_entities",[])+discover.get("occupancy_entities",[]))}
@@ -437,7 +442,8 @@ class Controller:
         if settings["energy_telemetry"]:
             for p in self.config["pumps"]:
                 samples.append(("pump",p["id"],{"power_w":self.power(p.get("power_entity")),"energy_kwh":self.energy(p.get("energy_entity")),
-                    **self.outdoor(p),"sampled_at":now}))
+                    **self.outdoor(p),"sampled_at":now,"energy_entity":p.get("energy_entity"),
+                    "head_ids":[h["id"] for h in self.config["heads"] if h.get("pump")==p["id"]]}))
         if settings["weather_telemetry"]:
             s=self.state(self.config.get("weather_entity"));weather={}
             if s:

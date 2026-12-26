@@ -1,3 +1,20 @@
+# 0.2.2 — measured energy activity diagnostics
+
+- Overview compares measured energy by reported head activity across heat pumps. Today, Yesterday and Last 7 calendar days.
+- Separate active, all-idle, all-off, idle + off, other, changed and unknown intervals; show idle energy share, mean idle/off watts, observed idle time and interval coverage.
+- Outdoor temperature vs idle/off power scatter plot uses actual measured counter deltas and valid endpoint outdoor readings.
+- Use historical head membership, both endpoint snapshots and recorded transitions; mixed/unknown intervals are not silently attributed to idle. New samples include expected head IDs and meter identity to catch incomplete membership and meter reassignment.
+- Reuse existing telemetry and configuration schema; no HVAC control policy changes. Classifications are approximate reported-activity diagnostics, not verified compressor or heater runtime.
+- Regression coverage for inactive/active/mixed states, short transitions, unknown membership, meter resets/switches and missing samples.
+
+# 0.2.1 — overview measurements and layout polish
+
+- Align form labels and controls; consistently sized text fields, select controls, and searchable entity pickers. Place expand/collapse chevrons inside the disclosure rows and correct singular setting counts.
+- Add measured energy today to each outdoor heat pump card, with interval coverage/partial indicators. Reuse existing five-minute telemetry without a storage migration.
+- Add average and median indoor temperature per heat pump, using current valid head readings and displaying valid/assigned coverage.
+- Preserve the existing configuration, operating mode, and telemetry schema. No controller policy changes.
+- Automated regression coverage for per-pump energy, zero versus missing data, midnight boundaries, indoor statistics, and frontend metric updates.
+
 # 0.2.0 — configuration reliability and modern panel
 
 - Hybrid overview with compressor membership, floor-grouped head status, setpoint/recovery targets, inferred mode conflict, and actual sampled energy/power.

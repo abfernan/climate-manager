@@ -2,7 +2,7 @@
 from __future__ import annotations
 import base64
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 import time
 import logging
@@ -14,6 +14,7 @@ from homeassistant.components.http import StaticPathConfig
 from homeassistant.util import dt as dt_util
 from .const import DOMAIN, VERSION, PANEL
 from .controller import Controller
+from .equipment import indoor_statistics
 from .policy import by_id, validate_config, resolve, period_for, effective_settings
 
 _LOGGER=logging.getLogger(__name__)
@@ -51,7 +52,8 @@ def current_view(c,include_inventory=True):
             action=s.attributes.get("hvac_action")
             if action=="heating":active_modes.add("heat")
             if action=="cooling":active_modes.add("cool")
-        pumps.append({**p,"heads":[h["id"] for h in attached],"conflict":bool(heat and cool),
+        indoor=indoor_statistics(c.read_room(h,effective_settings(c.config,h))[0] for h in attached)
+        pumps.append({**p,**indoor,"heads":[h["id"] for h in attached],"conflict":bool(heat and cool),
           "observed_mode":next(iter(active_modes)) if len(active_modes)==1 else "unknown",
           "power_w":c.power(p.get("power_entity")),"energy_kwh":c.energy(p.get("energy_entity")),**c.outdoor(p)})
     view={"version":VERSION,"config":c.config,"runtime":c.runtime,"status":c.status,"pumps":pumps,
@@ -184,15 +186,19 @@ async def ws_rediscover(hass,connection,msg):
         c=controller(hass);c.refresh_discovery(force=True);connection.send_result(msg["id"],current_view(c))
     except Exception as exc:result_error(connection,msg,exc)
 
-@websocket_api.websocket_command({vol.Required("type"):DOMAIN+"/energy_overview"})
+@websocket_api.websocket_command({vol.Required("type"):DOMAIN+"/energy_overview",vol.Optional("period",default="today"):vol.In(("today","yesterday","week"))})
 @websocket_api.async_response
 async def ws_energy_overview(hass,connection,msg):
     if not check_ws(connection,msg):return
     try:
         c=controller(hass)
         now=dt_util.now();midnight=now.replace(hour=0,minute=0,second=0,microsecond=0)
+        period=msg["period"]
+        start=midnight-timedelta(days=1 if period=="yesterday" else 6 if period=="week" else 0)
+        end=midnight if period=="yesterday" else now
         ids=[p["id"] for p in c.config["pumps"]]
-        result=await hass.async_add_executor_job(c.telemetry.energy_overview,ids,midnight.timestamp(),now.timestamp())
+        result=await hass.async_add_executor_job(c.telemetry.energy_overview,ids,start.timestamp(),end.timestamp())
+        result.update({"period":period,"start":start.isoformat(),"end":end.isoformat()})
         connection.send_result(msg["id"],result)
     except Exception as exc:result_error(connection,msg,exc)
 

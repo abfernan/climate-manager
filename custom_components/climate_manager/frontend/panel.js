@@ -81,7 +81,7 @@ function mergeConfig(current,incoming){
   out.operating_mode="monitor";return {config:out,notes};
 }
 class ClimateManagerPanel extends HTMLElement {
-  constructor(){super();this.attachShadow({mode:"open"});this.tab="Overview";this.data=null;this.draft=null;this.dirty=false;this.busy=false;this.error="";this.notice="";this.history=[];this.epoch=0;this.expanded=new Set();this.selectedHeads=new Set();this.optsCache=new Map();this.energy=null;}
+  constructor(){super();this.attachShadow({mode:"open"});this.tab="Overview";this.data=null;this.draft=null;this.dirty=false;this.busy=false;this.error="";this.notice="";this.history=[];this.epoch=0;this.expanded=new Set();this.selectedHeads=new Set();this.optsCache=new Map();this.energy=null;this.energyError=false;this.pumpEnergyViews=new Map();this.analysisPeriod="today";this.analysisData=null;this.analysisPump="";this.analysisToken=0;}
   set hass(h){this._hass=h;if(this.isConnected&&!this.data&&!this.busy)this.load();}
   set narrow(v){this._narrow=v;}
   set panel(v){this._panel=v;}
@@ -116,8 +116,8 @@ class ClimateManagerPanel extends HTMLElement {
   async loadEnergy(){
     if(!this.isConnected||this.energyLoading||this.tab!=="Overview"||this.busy)return;
     const epoch=this.epoch;this.energyLoading=true;
-    try{const data=await this.ws("energy_overview");if(this.isConnected&&epoch===this.epoch&&this.tab==="Overview"&&!this.dirty&&!this.busy){this.energy=data;this.updateEnergy();}}
-    catch{if(this.energyBox)this.energyBox.textContent="Energy history unavailable.";}finally{this.energyLoading=false;}
+    try{const data=await this.ws("energy_overview");if(this.isConnected&&epoch===this.epoch&&this.tab==="Overview"&&!this.dirty&&!this.busy){this.energy=data;this.energyError=false;this.updateEnergy();}}
+    catch{if(this.isConnected&&epoch===this.epoch&&this.tab==="Overview"&&!this.dirty&&!this.busy){this.energy=null;this.energyError=true;this.updateEnergy();}}finally{this.energyLoading=false;}
   }
   changeTab(t){if(this.tab===t)return;this.tab=t;this.epoch++;this.render();if(t==="Overview")this.loadEnergy();}
   mark(){this.dirty=true;this.epoch++;if(this.badge)this.badge.textContent="Unsaved changes";if(this.saveBtn)this.saveBtn.disabled=false;}
@@ -137,7 +137,7 @@ class ClimateManagerPanel extends HTMLElement {
     const snapshot=clone(this.draft);
     await this.run(async()=>{
       const saved=await this.ws("save",{config:snapshot,revision:snapshot.revision});
-      this.accept(saved,true);this.energy=null;const assigned=saved.config.heads.filter(h=>h.pump).length;
+      this.accept(saved,true);this.energy=null;this.energyError=false;this.analysisData=null;this.analysisToken++;this.analysisLoading=false;const assigned=saved.config.heads.filter(h=>h.pump).length;
       this.notice="Saved revision "+saved.config.revision+" · "+assigned+" of "+saved.config.heads.length+" heads assigned"+(saved.save_duration_ms!=null?" · server "+(saved.save_duration_ms/1000).toFixed(2)+"s":"")+". Startup grace restarted.";
     },"Saving configuration…");
   }
@@ -215,7 +215,7 @@ class ClimateManagerPanel extends HTMLElement {
     const area=this.area(h);if(!area)return [];
     return this.entityOpts(domain,e=>e.area_id===area&&(!filter||filter(e))).slice(1);
   }
-  value(parent,label,value){const p=node("div",null,"metric");p.append(node("small",label),node("strong",value??"—"));parent.append(p);}
+  value(parent,label,value){const p=node("div",null,"metric");p.append(node("small",label),node("strong",value??"—"));parent.append(p);return p;}
   details(parent,title){const d=node("details");d.append(node("summary",title));parent.append(d);return d;}
   lazy(parent,title,key,builder,defaultOpen=false){
     const d=this.details(parent,title);let built=false;const body=node("div",null,"detail-content");d.append(body);
@@ -237,18 +237,18 @@ class ClimateManagerPanel extends HTMLElement {
       button{cursor:pointer;border:1px solid var(--cm-line);border-radius:8px;background:var(--cm-card);color:inherit;padding:8px 13px;font:inherit;font-weight:600;transition:background .12s,border-color .12s} button:hover:not(:disabled){background:var(--cm-soft);border-color:var(--cm-accent)}
       nav button{border:0;background:transparent;white-space:nowrap} button.primary,nav .active{background:var(--cm-accent);color:var(--cm-on);border-color:transparent} button.primary:hover:not(:disabled),nav .active:hover:not(:disabled){opacity:.9;background:var(--cm-accent);color:var(--cm-on)} button:disabled{opacity:.48;cursor:default}
       button.danger{color:var(--error-color,#dc5555)}.card{border:1px solid var(--cm-line);border-radius:16px;padding:19px 21px;background:var(--cm-card);margin:14px 0;box-shadow:0 2px 8px #00000005}
-      .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr));gap:12px}.grid.compact{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.kpis{margin-top:16px}.metric{display:flex;flex-direction:column;gap:3px;padding:13px 15px;background:var(--cm-soft);border-radius:11px;min-width:0}.metric strong{font-size:21px;line-height:1.32;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+      .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr));gap:12px}.grid.compact{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.kpis{margin-top:16px}.metric{display:flex;flex-direction:column;gap:3px;padding:13px 15px;background:var(--cm-soft);border-radius:11px;min-width:0}.metric-detail{font-size:11px;line-height:1.4;margin-top:auto}.metric strong{font-size:21px;line-height:1.32;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
       .kpis .metric strong{font-size:25px;letter-spacing:-.6px}.kpis+.row{margin:12px 0}.pump-grid,.room-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,310px),1fr));gap:12px;margin:15px 0}
       .pump-card,.room-card{border:1px solid var(--cm-line);border-radius:13px;padding:15px;min-width:0;background:var(--cm-card);display:flex;flex-direction:column;gap:7px}.pump-card{border-top:3px solid var(--cm-accent)}.pump-card>.row,.room-card>.row{justify-content:space-between;align-items:flex-start}.pump-card h3,.room-card h3{margin:0;overflow-wrap:anywhere}.pump-card small{overflow-wrap:anywhere}
       .connection{display:flex;justify-content:space-between;gap:10px;position:relative;padding:6px 0 6px 14px;border-left:2px solid var(--cm-line)}.connection:before{content:"";position:absolute;width:10px;height:1px;left:0;top:50%;background:var(--cm-line)}.connection small{white-space:nowrap}
       .temp-reading{display:flex;align-items:baseline;gap:7px}.temp-reading strong{font-size:39px;font-weight:700;font-variant-numeric:tabular-nums;letter-spacing:-1.7px}.room-card .metric strong{font-size:18px}.room-card .metric{padding:10px}.pill,.tag{border-radius:999px;padding:4px 9px;font-size:12px;font-weight:600;background:var(--cm-soft)}.pill{color:var(--cm-accent)}.conflict,.warning-box{background:#dc8c2520;color:var(--warning-color,#c47b13)}.warning-box{border-radius:8px;padding:9px;margin:4px 0}.status-tag{color:var(--cm-accent)}.hvac-heating{background:#ea923421;color:var(--warning-color,#c97913)}.hvac-cooling{background:#1c93e320;color:var(--info-color,#2996df)}.hvac-idle{color:var(--cm-muted)}
-      .field{display:grid;gap:5px;margin:9px 0;min-width:0}.field-title{font-weight:600}.field small{line-height:1.5}.field input[type=checkbox]{justify-self:start}
+      .field{display:grid;align-content:start;grid-auto-rows:max-content;gap:6px;margin:9px 0;min-width:0}.field-title{font-weight:600;line-height:1.4}.field small{line-height:1.5;margin:0}.field input[type=checkbox]{justify-self:start}.field>input:not([type=checkbox]):not([type=radio]),.field>select,.field>.picker>.picker-button{height:40px;width:100%;line-height:1.4;margin:0}.field>input[type=checkbox]{margin:0}.field>.picker{align-self:start}
       input,select,textarea{font:inherit;color:inherit;background:var(--cm-card);border:1px solid var(--cm-line);border-radius:8px;padding:9px 10px;max-width:100%;min-width:0} input:focus,select:focus,button:focus-visible{outline:2px solid var(--cm-accent);outline-offset:1px}
       input[type=checkbox]{width:18px;height:18px;accent-color:var(--cm-accent);padding:0} .check{display:flex;align-items:center;gap:7px;padding:4px}.multi{margin:11px 0}.chips{display:flex;gap:7px;flex-wrap:wrap;margin:6px 0}.chip{max-width:100%;background:var(--cm-soft);border:1px solid var(--cm-line);border-radius:8px;display:flex;align-items:center;gap:4px;padding:4px 8px;font-size:13px;overflow-wrap:anywhere}.chip-remove{background:transparent;border:0;padding:0 5px;font-size:17px}
-      .picker{position:relative;min-width:0;width:100%}.row>.picker{flex:1;min-width:min(220px,100%)} .picker-button{width:100%;text-align:left;text-overflow:ellipsis;overflow:hidden;white-space:nowrap;position:relative;padding-right:27px;font-weight:500}.picker-button:after{content:"▾";position:absolute;right:10px;top:8px}.picker-menu{position:relative;z-index:4;background:var(--cm-card);border:1px solid var(--cm-line);box-shadow:0 8px 16px #0002;border-radius:10px;padding:7px;margin-top:4px;display:grid;gap:5px}.picker-menu input{width:100%}.picker-results{display:grid;max-height:250px;overflow:auto}.picker-option{border:0;text-align:left;white-space:normal;font-size:13px;font-weight:400;overflow-wrap:anywhere}.picker-option[aria-selected=true]{background:var(--cm-soft);font-weight:600}
+      .picker{position:relative;min-width:0;width:100%}.row>.picker{flex:1;min-width:min(220px,100%)} .picker-button{width:100%;text-align:left;text-overflow:ellipsis;overflow:hidden;white-space:nowrap;position:relative;padding-right:27px;font-weight:500}.picker-button:after{content:"▾";position:absolute;right:10px;top:50%;transform:translateY(-50%)}.picker-menu{position:relative;z-index:4;background:var(--cm-card);border:1px solid var(--cm-line);box-shadow:0 8px 16px #0002;border-radius:10px;padding:7px;margin-top:4px;display:grid;gap:5px}.picker-menu input{width:100%}.picker-results{display:grid;max-height:250px;overflow:auto}.picker-option{border:0;text-align:left;white-space:normal;font-size:13px;font-weight:400;overflow-wrap:anywhere}.picker-option[aria-selected=true]{background:var(--cm-soft);font-weight:600}
       .error,.info{padding:12px;border-radius:10px;margin:10px 0;white-space:pre-wrap}.error{color:var(--error-color,#dc5555);background:#ef444415;border:1px solid #ef444450}.info{background:#16a34a10;border:1px solid #16a34a40}
-      details{border-top:1px solid var(--cm-line);padding:12px 0} summary{font-weight:650;cursor:pointer;list-style:disclosure-closed;overflow-wrap:anywhere} details[open]>summary{list-style:disclosure-open;margin-bottom:8px}.detail-content{padding-top:4px}.row{display:flex;gap:9px;align-items:center;flex-wrap:wrap}
-      table{width:100%;border-collapse:collapse;font-size:13px}td,th{border-bottom:1px solid var(--cm-line);padding:8px;text-align:left;vertical-align:middle}th{color:var(--cm-muted);font-weight:600}td input[type=number]{width:85px} .scroll{overflow:auto}td select{min-width:130px}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--cm-soft);padding:10px;border-radius:8px}.chart-grid{stroke:var(--cm-line);stroke-width:.8}.chart-text{fill:var(--cm-muted);font-size:10px}.chart-line{stroke:var(--cm-chart);stroke-width:2.4;stroke-linejoin:round;stroke-linecap:round}.chart-dot{fill:var(--cm-chart)}.chart-labels{justify-content:space-between}.energy-chart{width:100%;max-height:230px;display:block}.schedule-strip{display:flex;min-height:40px;overflow:hidden;border-radius:10px;background:var(--cm-soft);margin:12px 0}.schedule-segment{border-right:1px solid var(--cm-card);padding:7px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;background:color-mix(in srgb,var(--cm-accent) 12%,var(--cm-soft));font-size:12px}.settings-group{border:1px solid var(--cm-line);border-radius:12px;margin:8px 0;padding:12px}.settings-group summary{padding:4px}.settings-group small{display:block}
+      details{border-top:1px solid var(--cm-line);padding:12px 0} summary{font-weight:650;cursor:pointer;list-style:none;display:flex;align-items:center;gap:11px;padding:3px 0;overflow-wrap:anywhere;min-width:0} summary::-webkit-details-marker{display:none} summary::marker{content:""} summary::before{content:"";display:block;flex:0 0 7px;width:7px;height:7px;box-sizing:border-box;border-right:2px solid currentColor;border-bottom:2px solid currentColor;margin:0 3px;transform:rotate(-45deg);opacity:.8} details[open]>summary{margin-bottom:6px} details[open]>summary::before{transform:rotate(45deg)}.detail-content{padding-top:4px}.row{display:flex;gap:9px;align-items:center;flex-wrap:wrap}
+      table{width:100%;border-collapse:collapse;font-size:13px}td,th{border-bottom:1px solid var(--cm-line);padding:8px;text-align:left;vertical-align:middle}th{color:var(--cm-muted);font-weight:600}td input[type=number]{width:85px} .scroll{overflow:auto}td select{min-width:130px}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--cm-soft);padding:10px;border-radius:8px}.chart-grid{stroke:var(--cm-line);stroke-width:.8}.chart-text{fill:var(--cm-muted);font-size:10px}.chart-line{stroke:var(--cm-chart);stroke-width:2.4;stroke-linejoin:round;stroke-linecap:round}.chart-dot{fill:var(--cm-chart)}.analysis-controls{align-items:flex-end;gap:14px}.analysis-controls .field{min-width:190px}.analysis-controls>button{margin-bottom:9px}.activity-table td:not(:first-child),.activity-table th:not(:first-child){text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}.activity-table td:nth-child(2) small{display:block;font-size:10px}.activity-scatter{width:100%;max-height:320px;display:block;margin:10px 0}.scatter-key{width:10px;height:10px;border-radius:50%;display:inline-block}.scatter-key.idle{background:#e28d36}.scatter-key.off{background:#318fca}.scatter-key.idle_off{background:#9c79cc}.scatter-point.idle{fill:#e28d36}.scatter-point.off{fill:#318fca}.scatter-point.idle_off{fill:#9c79cc}.scatter-point{opacity:.77}.chart-labels{justify-content:space-between}.energy-chart{width:100%;max-height:230px;display:block}.schedule-strip{display:flex;min-height:40px;overflow:hidden;border-radius:10px;background:var(--cm-soft);margin:12px 0}.schedule-segment{border-right:1px solid var(--cm-card);padding:7px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;background:color-mix(in srgb,var(--cm-accent) 12%,var(--cm-soft));font-size:12px}.settings-group{border:1px solid var(--cm-line);border-radius:12px;margin:8px 0;padding:12px}.settings-group summary{padding:5px 4px}.settings-group small{display:block}
       @media(max-width:700px){.wrap{padding:13px}.grid{grid-template-columns:1fr}.grid.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.card{padding:14px}.metric strong{font-size:19px}.kpis .metric strong{font-size:19px}h1{font-size:24px}.pump-grid,.room-grid{grid-template-columns:1fr}.row>input[type=search]{flex:1}.schedule-segment{padding:7px 3px;font-size:10px}}
     `;root.append(style);const wrap=node("main",null,"wrap");root.append(wrap);
     const header=node("header");const head=node("div");head.append(node("h1","Climate Manager"),node("div","Local climate control · "+(this.data?"v"+this.data.version:"Loading"),"sub"));header.append(head,node("div",null,"grow"));
@@ -275,21 +275,34 @@ class ClimateManagerPanel extends HTMLElement {
     this.field(top,"Controller operating mode",c.operating_mode,v=>c.operating_mode=v,{options:[{value:"monitor",label:"Monitor Only"},{value:"paused",label:"Paused"},{value:"managed",label:"Managed (experimental)"}],help:"Save changes to activate. Only individually enabled heads are eligible."});
     const actions=node("div",null,"row");for(const k of ["active","standby","hibernate"])actions.append(this.btn(c.home_options[k],()=>this.action("set_home_state",{home_state:k})));actions.append(this.btn("Evaluate now",()=>this.action("reconcile")));top.append(actions);
     const energy=this.section(parent,"Energy today","Five-minute samples across configured heat pumps. Missing measurements leave gaps.");
-    this.energyBox=node("div");energy.append(this.energyBox);this.updateEnergy();
-    const pp=this.section(parent,"Outdoor heat pumps","Actual compressor mode is inferred from head HVAC actions. Conflicts are informational only.");
+    this.energyBox=node("div");energy.append(this.energyBox);this.pumpEnergyViews=new Map();
+    const pp=this.section(parent,"Outdoor heat pumps","Energy is measured today from meter intervals; indoor statistics use available current readings from assigned heads. Compressor mode is inferred; conflicts are informational only.");
     const grid=node("div",null,"pump-grid");pp.append(grid);
     if(!d.pumps.length)grid.append(node("p","Add heat pumps under Equipment.","muted"));
     for(const p of d.pumps){
       const card=node("article",null,"pump-card");const title=node("div",null,"row");title.append(node("h3",p.name),node("span",p.conflict?"Mode conflict":titleCase(p.observed_mode||"unknown"),p.conflict?"pill conflict":"pill"));card.append(title);
       if(p.conflict)card.append(node("small","Inferred prevailing mode: "+titleCase(p.observed_mode||"unknown")));
-      const m=node("div",null,"grid compact");this.value(m,"Current power",p.power_w==null?"—":(p.power_w/1000).toFixed(2)+" kW");this.value(m,"Outdoor",p.outdoor_f==null?"—":p.outdoor_f.toFixed(1)+" °F");card.append(m);
+      const m=node("div",null,"grid compact");
+      this.value(m,"Current power",p.power_w==null?"—":(p.power_w/1000).toFixed(2)+" kW");
+      const energyMetric=this.value(m,"Energy today","—");
+      const energyCoverage=node("small",null,"metric-detail");energyMetric.append(energyCoverage);
+      this.pumpEnergyViews.set(p.id,{value:energyMetric.children[1],coverage:energyCoverage,configured:!!p.energy_entity});
+      const temp=v=>Number.isFinite(v)?v.toFixed(1)+" °F":"—";
+      this.value(m,"Average indoor",temp(p.indoor_avg_f));
+      this.value(m,"Median indoor",temp(p.indoor_median_f));
+      this.value(m,"Outdoor",temp(p.outdoor_f));
+      const n=p.indoor_valid_count,total=p.indoor_head_count;
+      this.value(m,"Indoor readings",Number.isInteger(n)&&Number.isInteger(total)?n+" / "+total:"—");
+      card.append(m);
       card.append(node("small",p.outdoor_source?(titleCase(p.outdoor_source_kind)+" · "+p.outdoor_source+" · "+Math.round(p.outdoor_age_minutes)+" min ago"):"No fresh outdoor reading"));
       const connected=committed.heads.filter(h=>p.heads.includes(h.id));
       card.append(node("h4",connected.length+" connected heads"));for(const h of connected){const state=d.status[h.id]||{};const row=node("div",null,"connection");row.append(node("span",h.name),node("small",titleCase(state.hvac_action||state.mode||"unknown")));card.append(row);}
       if(!connected.length)card.append(node("small","No assigned heads. Use Equipment → Head assignments."));
       grid.append(card);
     }
+    this.updateEnergy();
     const unassigned=committed.heads.filter(h=>!h.pump);if(unassigned.length)pp.append(node("p","Unassigned · "+unassigned.map(h=>h.name).join(", "),"warning-box"));
+    this.energyAnalysis(parent);
     const sec=this.section(parent,"Room climate","Current room temperature, requested setpoint and final policy target.");
     const groups=new Map();for(const h of committed.heads){const f=this.floor(h)||"Unassigned floor";if(!groups.has(f))groups.set(f,[]);groups.get(f).push(h);}
     for(const [floor,heads] of groups){
@@ -309,9 +322,23 @@ class ClimateManagerPanel extends HTMLElement {
     const hs=this.section(parent,"Homecoming","Schedule the future transition to Active (Managed mode only).");hs.append(node("p","Scheduled: "+(d.runtime.homecoming?when(d.runtime.homecoming):"None")+(d.runtime.homecoming_missed?" · Last missed: "+when(d.runtime.homecoming_missed):"")));
     const input=node("input");input.type="datetime-local";input.setAttribute("aria-label","Homecoming time");hs.append(input,this.btn("Schedule",()=>{if(input.value)this.action("schedule_homecoming",{start:new Date(input.value).getTime()/1000});}),this.btn("Cancel",()=>this.action("schedule_homecoming")));
   }
+  updatePumpEnergy(){
+    for(const [id,view] of this.pumpEnergyViews){
+      const data=this.energy?.per_pump;
+      const meter=data&&Object.hasOwn(data,id)?data[id]:null;
+      view.value.textContent=meter&&Number.isFinite(meter.energy_kwh)?meter.energy_kwh.toFixed(2)+" kWh":"—";
+      if(!this.energy)view.coverage.textContent=this.energyError?"History unavailable":"Loading…";
+      else if(!view.configured&&!meter?.known_intervals)view.coverage.textContent="No energy meter configured";
+      else if(!meter)view.coverage.textContent="History unavailable";
+      else if(!meter.known_intervals)view.coverage.textContent=meter.expected_intervals?"No valid intervals yet":"No elapsed intervals yet";
+      else view.coverage.textContent=meter.known_intervals+" / "+meter.expected_intervals+" intervals"+(meter.known_intervals<meter.expected_intervals?" · partial":"");
+    }
+  }
   updateEnergy(){
+    this.updatePumpEnergy();
+    if(this.analysisPeriod==="today")this.updateActivityAnalysis();
     if(!this.energyBox)return;const b=this.energyBox;b.replaceChildren();const e=this.energy;
-    if(!e){b.append(node("small","Loading energy history…"));return;}
+    if(!e){b.append(node("small",this.energyError?"Energy history unavailable.":"Loading energy history…"));return;}
     const line=node("div",null,"row");line.append(node("strong",e.energy_kwh==null?"—":e.energy_kwh.toFixed(2)+" kWh"),node("small",e.known_intervals+" / "+e.expected_intervals+" meter intervals available"+(e.known_intervals<e.expected_intervals?" · partial total":"")));b.append(line);
     const data=e.points||[],valid=data.filter(p=>p.power_w!=null);
     if(!valid.length){b.append(node("p","No complete power samples yet. Configure the SPAN meters and allow telemetry to collect.","muted"));return;}
@@ -321,6 +348,82 @@ class ClimateManagerPanel extends HTMLElement {
     let path="",gap=true;data.forEach((p,i)=>{if(p.power_w==null){gap=true;return;}const x=42+i*554/Math.max(1,data.length-1),y=102-p.power_w/max*92;path+=(gap?"M":"L")+x+" "+y+" ";gap=false;});
     create("path",{d:path,fill:"none",class:"chart-line"});data.forEach((p,i)=>{if(p.power_w!=null&&data[i-1]?.power_w==null&&data[i+1]?.power_w==null)create("circle",{cx:42+i*554/Math.max(1,data.length-1),cy:102-p.power_w/max*92,r:3,class:"chart-dot"});});
     b.append(svg);const labels=node("div",null,"row chart-labels");labels.append(node("small",new Date(data[0].ts*1000).toLocaleTimeString([], {hour:"numeric",minute:"2-digit"})),node("small",new Date(data.at(-1).ts*1000).toLocaleTimeString([], {hour:"numeric",minute:"2-digit"})));b.append(labels);
+  }
+  energyAnalysis(parent){
+    const s=this.section(parent,"Energy by reported head activity","Compare measured meter deltas against the heads’ reported activity. This does not establish actual compressor runtime or identify which component used the electricity.");
+    const controls=node("div",null,"row analysis-controls");
+    this.field(controls,"Period",this.analysisPeriod,v=>{this.analysisPeriod=v;this.analysisData=null;this.analysisError=false;this.analysisToken++;this.analysisLoading=false;this.updateActivityAnalysis();if(v!=="today")this.loadActivityAnalysis();},{options:[{value:"today",label:"Today"},{value:"yesterday",label:"Yesterday"},{value:"week",label:"Last 7 calendar days"}],noDirty:true});
+    controls.append(this.btn("Refresh analysis",()=>{if(this.analysisPeriod==="today")this.loadEnergy();else this.loadActivityAnalysis();}));
+    s.append(controls);
+    this.analysisBox=node("div");s.append(this.analysisBox);
+    this.updateActivityAnalysis();
+  }
+  async loadActivityAnalysis(){
+    if(this.analysisPeriod==="today"||this.analysisLoading)return;
+    const period=this.analysisPeriod,token=++this.analysisToken,rev=this.data.config.revision;
+    this.analysisLoading=true;this.analysisError=false;this.updateActivityAnalysis();
+    try{
+      const r=await this.ws("energy_overview",{period});
+      if(token===this.analysisToken&&period===this.analysisPeriod&&rev===this.data.config.revision){this.analysisData=r;this.analysisError=false;}
+    }catch{if(token===this.analysisToken){this.analysisData=null;this.analysisError=true;}}
+    finally{if(token===this.analysisToken){this.analysisLoading=false;if(this.tab==="Overview")this.updateActivityAnalysis();}}
+  }
+  updateActivityAnalysis(){
+    const b=this.analysisBox;if(!b||this.tab!=="Overview")return;
+    b.replaceChildren();
+    const data=this.analysisPeriod==="today"?this.energy:this.analysisData;
+    if(!data){b.append(node("p",this.analysisPeriod==="today"?(this.energyError?"Energy history unavailable.":"Loading history…"):(this.analysisLoading?"Loading history…":this.analysisError?"Energy history unavailable. Retry Refresh analysis.":"Select Refresh analysis to load this period."),"muted"));return;}
+    if(data.start&&data.end)b.append(node("small","Home Assistant local time: "+data.start.slice(0,16).replace("T"," ")+" – "+data.end.slice(0,16).replace("T"," ")));
+    const pumps=this.data.pumps||[],meters=data.per_pump||{};
+    const categories=[["active","Active"],["idle","All idle"],["off","All off"],["idle_off","Idle + off"],["other","Other"],["mixed","Changed"],["unknown","Unknown"]];
+    const fmt=n=>Number.isFinite(n)?n.toFixed(2):"—";
+    const watts=n=>Number.isFinite(n)?Math.round(n)+" W":"—";
+    if(!pumps.length){b.append(node("p","Configure heat pumps first.","muted"));return;}
+    const wrap=node("div",null,"scroll");
+    const t=node("table",null,"activity-table");const tr=node("tr");
+    for(const h of ["Heat pump","Total kWh",...categories.map(x=>x[1]+" kWh"),"Idle share"])tr.append(node("th",h));
+    t.append(tr);
+    for(const p of pumps){
+      const m=Object.hasOwn(meters,p.id)?meters[p.id]:{},a=m.activity||{};
+      const row=node("tr"),total=node("td");total.append(node("strong",fmt(m.energy_kwh)),node("small",(m.known_intervals??0)+"/"+(m.expected_intervals??0)+" intervals"+(m.known_intervals<m.expected_intervals?" · partial":"")));
+      row.append(node("td",p.name),total);
+      for(const [k] of categories)row.append(node("td",fmt(a[k]?.energy_kwh)));
+      row.append(node("td",Number.isFinite(m.idle_percent)?m.idle_percent.toFixed(1)+"%":"—"));t.append(row);
+    }
+    wrap.append(t);b.append(wrap);
+    b.append(node("p","All idle = every assigned head reports idle. Idle + off = at least one idle and the rest off. Active = at least one reports heating/cooling. Other includes fan/dry or reported defrost/preheat. Changed = an observed activity transition within the interval. Unknown = insufficient data or membership changes. The share uses measured energy only; missing intervals are not zero.","muted"));
+    if(!pumps.some(p=>p.id===this.analysisPump))this.analysisPump=[...pumps].sort((a,b)=>(meters[b.id]?.energy_kwh??-1)-(meters[a.id]?.energy_kwh??-1))[0].id;
+    this.field(b,"Inspect heat pump",this.analysisPump,v=>{this.analysisPump=v;this.updateActivityAnalysis();},{options:this.objOpts(pumps),noDirty:true});
+    const m=Object.hasOwn(meters,this.analysisPump)?meters[this.analysisPump]:{},a=m.activity||{},stats=node("div",null,"grid compact");
+    this.value(stats,"Mean all-idle power",watts(a.idle?.avg_power_w));
+    this.value(stats,"Mean all-off power",watts(a.off?.avg_power_w));
+    this.value(stats,"Mean idle + off power",watts(a.idle_off?.avg_power_w));
+    const hrs=Number.isFinite(a.idle?.seconds)&&a.idle.intervals?a.idle.seconds/3600:null;
+    this.value(stats,"Observed all-idle time",hrs==null?"—":hrs.toFixed(2)+" h");
+    b.append(stats);
+    this.activityScatter(b,m.idle_points||[]);
+  }
+  activityScatter(parent,points){
+    parent.append(node("h3","Idle / off power versus outdoor temperature"));
+    const data=points.filter(p=>Number.isFinite(p.outdoor_f)&&Number.isFinite(p.power_w)&&["idle","off","idle_off"].includes(p.activity));
+    if(!data.length){parent.append(node("p","No classified idle/off intervals with outdoor temperature yet.","muted"));return;}
+    const legend=node("div",null,"row");
+    for(const [k,label] of [["idle","All idle"],["off","All off"],["idle_off","Idle + off"]]){const dot=node("span",null,"scatter-key "+k);legend.append(dot,node("small",label));}
+    parent.append(legend);
+    const svg=document.createElementNS("http://www.w3.org/2000/svg","svg");svg.setAttribute("viewBox","0 0 620 260");svg.setAttribute("role","img");svg.setAttribute("aria-label","Measured average interval power in watts versus outdoor temperature in Fahrenheit, grouped by reported idle/off heads");svg.classList.add("activity-scatter");
+    const make=(tag,attrs,text)=>{const el=document.createElementNS(svg.namespaceURI,tag);for(const [k,v] of Object.entries(attrs))el.setAttribute(k,String(v));if(text!=null)el.textContent=text;svg.append(el);return el;};
+    const min=Math.floor(Math.min(...data.map(x=>x.outdoor_f))/5)*5,max=Math.max(min+5,Math.ceil(Math.max(...data.map(x=>x.outdoor_f))/5)*5),peak=Math.max(100,Math.ceil(Math.max(...data.map(x=>x.power_w))/100)*100);
+    const px=v=>58+(v-min)/(max-min)*548,py=v=>208-v/peak*180;
+    for(let i=0;i<=4;i++){const val=peak*i/4,y=py(val),temp=min+(max-min)*i/4,x=px(temp);
+      make("line",{x1:58,x2:606,y1:y,y2:y,class:"chart-grid"});
+      make("text",{x:50,y:y+4,"text-anchor":"end",class:"chart-text"},Math.round(val));
+      make("text",{x,y:226,"text-anchor":"middle",class:"chart-text"},temp.toFixed(1));
+    }
+    make("text",{x:8,y:16,class:"chart-text"},"W");
+    make("text",{x:332,y:247,"text-anchor":"middle",class:"chart-text"},"Outdoor temperature (°F)");
+    for(const p of data){const circle=make("circle",{cx:px(p.outdoor_f),cy:py(p.power_w),r:3.4,class:"scatter-point "+p.activity});
+      const title=document.createElementNS(svg.namespaceURI,"title");title.textContent=when(p.ts)+" · "+p.outdoor_f+"°F · "+Math.round(p.power_w)+" W · "+p.activity.replaceAll("_"," ");circle.append(title);}
+    parent.append(svg,node("small",data.length+" observed intervals · mean interval watts from energy deltas, not instantaneous power. Correlation does not prove heater operation."));
   }
   equipment(parent){
     const c=this.draft;
@@ -455,7 +558,7 @@ class ClimateManagerPanel extends HTMLElement {
     const search=node("input");search.type="search";search.placeholder="Search settings";search.setAttribute("aria-label","Search settings");section.append(search);const groups=node("div");section.append(groups);
     const build=(query="")=>{groups.replaceChildren();const q=query.trim().toLowerCase();for(const [title,desc,keys] of SETTINGS_GROUPS){
       const match=keys.filter(k=>!q||(title+" "+SETTINGS[k].join(" ")).toLowerCase().includes(q));if(!match.length)continue;
-      const d=this.lazy(groups,title+" · "+match.length+" settings","settings:"+title,body=>{
+      const d=this.lazy(groups,title+" · "+match.length+(match.length===1?" setting":" settings"),"settings:"+title,body=>{
         body.append(node("p",desc,"muted"));const grid=node("div",null,"grid");body.append(grid);
         for(const k of match){const [label,help]=SETTINGS[k],v=c.settings[k];const item=node("div");this.field(item,label,v,n=>c.settings[k]=n,{type:typeof v==="boolean"?"checkbox":"number",step:"any",help,disabled:["notification_enabled","adaptive_recovery_enabled","demand_management_enabled"].includes(k)});grid.append(item);}
       },!!q);d.classList.add("settings-group");

@@ -1,6 +1,9 @@
 """Pure equipment association and outdoor sensor selection helpers."""
 from __future__ import annotations
 
+from math import isfinite
+from statistics import mean, median
+
 def members(config, pump_id):
     return [h for h in config["heads"] if h.get("pump") == pump_id]
 
@@ -68,3 +71,15 @@ def select_outdoor(candidates, reader):
         if value is not None:
             return {"outdoor_f": value, "outdoor_source": entity, "outdoor_source_kind": kind, "outdoor_age_minutes": age}
     return {"outdoor_f": None, "outdoor_source": None, "outdoor_source_kind": "unavailable", "outdoor_age_minutes": None}
+
+
+def indoor_statistics(readings):
+    """One current, accepted Fahrenheit reading per assigned head; missing is not zero."""
+    values = list(readings)
+    valid = [v for v in values if isinstance(v, (int, float)) and not isinstance(v, bool) and isfinite(v)]
+    return {
+        "indoor_avg_f": mean(valid) if valid else None,
+        "indoor_median_f": median(valid) if valid else None,
+        "indoor_valid_count": len(valid),
+        "indoor_head_count": len(values),
+    }

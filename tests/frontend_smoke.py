@@ -12,7 +12,7 @@ spec=importlib.util.spec_from_file_location("policy",root/"policy.py")
 policy=importlib.util.module_from_spec(spec);spec.loader.exec_module(policy)
 c=policy.default_config()
 c["revision"]=3
-c["pumps"]=[{"id":f"p{i}","name":f"Heat Pump {i}","floors":[f"Floor {i}"],"power_entity":"","energy_entity":"","outdoor_entity":"","model":""} for i in range(1,4)]
+c["pumps"]=[{"id":f"p{i}","name":f"Heat Pump {i}","floors":[f"Floor {i}"],"power_entity":"","energy_entity":f"sensor.energy_{i}","outdoor_entity":"","model":""} for i in range(1,4)]
 inventory=[];status={}
 def entity(e,name,area="",floor="",device_class=None,unit=None):
     inventory.append(dict(entity_id=e,name=name,domain=e.split(".")[0],area_id=area,area=area,floor_name=floor,device_class=device_class,unit=unit))
@@ -26,7 +26,7 @@ for i in range(1,15):
     status[h["id"]]=dict(room_f=67+i/10,setpoint_f=69,desired_f=72,next_f=70,ramping=i==1,hvac_action="heating" if i%3==0 else "idle",mode="heat",sensor_source="physical",runtime_status="monitor",reason="Schedule")
 for i in range(1500):entity(f"sensor.example_{i}",f"Sensor {i}",device_class="temperature",unit="°F")
 policy.validate_config(c)
-fixture=dict(version="0.2.0",config=c,runtime={"overrides":{},"specials":{},"ramps":{}},status=status,pumps=[],inventory=inventory,home_state="active",discovery={},storage={},history=[])
+fixture=dict(version="0.2.2",config=c,runtime={"overrides":{},"specials":{},"ramps":{}},status=status,pumps=[],inventory=inventory,home_state="active",discovery={},storage={},history=[])
 with sync_playwright() as pw:
     browser=pw.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH"),args=["--no-sandbox"])
     page=browser.new_page(viewport={"width":1440,"height":1050})
@@ -37,13 +37,13 @@ with sync_playwright() as pw:
       window.server=fixture; window.saved=[]; window.delay=false;
       const copy=x=>JSON.parse(JSON.stringify(x)); 
       const view=msg=>{const r=copy(window.server);
-        r.pumps=r.config.pumps.map(p=>({...p,heads:r.config.heads.filter(h=>h.pump===p.id).map(h=>h.id),conflict:false,observed_mode:"heat",outdoor_f:42,power_w:1000,outdoor_source:"sensor.outdoor",outdoor_source_kind:"built_in",outdoor_age_minutes:1})); 
+        r.pumps=r.config.pumps.map(p=>{const heads=r.config.heads.filter(h=>h.pump===p.id).map(h=>h.id),values=heads.map(h=>r.status[h]?.room_f).filter(Number.isFinite).sort((a,b)=>a-b),n=values.length;return {...p,heads,conflict:false,observed_mode:"heat",outdoor_f:42,power_w:1000,outdoor_source:"sensor.outdoor",outdoor_source_kind:"built_in",outdoor_age_minutes:1,indoor_avg_f:n?values.reduce((a,b)=>a+b,0)/n:null,indoor_median_f:n?(values[Math.floor((n-1)/2)]+values[Math.floor(n/2)])/2:null,indoor_valid_count:n,indoor_head_count:heads.length};}); 
         if(msg.inventory===false)delete r.inventory;return r;};
       window.panel=document.querySelector("climate-manager-panel");
       panel.hass={callWS:async msg=>{
         if(msg.type.endsWith("/get")||msg.type.endsWith("/rediscover")){const r=view(msg);if(window.delay){window.delay=false;return new Promise(resolve=>window.releasePoll=()=>resolve(r));}return r;}
         if(msg.type.endsWith("/save")){if(msg.revision!==server.config.revision)throw Error("Revision mismatch");window.saved.push(copy(msg.config));server.config=copy(msg.config);server.config.revision++;return view(msg);}
-        if(msg.type.endsWith("/energy_overview")){const t=Date.now()/1000;return {energy_kwh:2.7,known_intervals:4,expected_intervals:5,points:[{ts:t-1200,power_w:1000},{ts:t-900,power_w:2200},{ts:t-600,power_w:null},{ts:t-300,power_w:1800},{ts:t,power_w:3000}]};}
+        if(msg.type.endsWith("/energy_overview")){const t=Date.now()/1000;return {energy_kwh:2.7,known_intervals:4,expected_intervals:5,per_pump:{p1:{energy_kwh:1.25,known_intervals:2,expected_intervals:3},p2:{energy_kwh:1.45,known_intervals:2,expected_intervals:3},p3:{energy_kwh:null,known_intervals:0,expected_intervals:3}},points:[{ts:t-1200,power_w:1000},{ts:t-900,power_w:2200},{ts:t-600,power_w:null},{ts:t-300,power_w:1800},{ts:t,power_w:3000}]};}
         throw Error("Unexpected "+msg.type);
       }};
     }""",fixture)
@@ -79,7 +79,19 @@ with sync_playwright() as pw:
     assert panel.get_by_text("3 / 14",exact=True).is_visible()
     assert panel.get_by_text("3 connected heads",exact=True).is_visible()
     panel.get_by_role("img",name="Measured total heat pump power in kW, gaps indicate missing meters").wait_for()
+    pump=panel.locator(".pump-card").filter(has=page.get_by_role("heading",name="Heat Pump 1",exact=True))
+    pump.get_by_text("1.25 kWh",exact=True).wait_for()
+    assert pump.locator(".metric").filter(has_text="Average indoor").get_by_text("67.2 °F",exact=True).is_visible()
+    assert pump.locator(".metric").filter(has_text="Median indoor").get_by_text("67.2 °F",exact=True).is_visible()
     panel.get_by_role("button",name="Settings",exact=True).click()
+    # Match the control alignment in the General screenshot.
+    general=panel.locator("section").filter(has=page.get_by_role("heading",name="General",exact=True))
+    inputs=[general.get_by_label(label,exact=True).bounding_box() for label in ["Home State helper","Appearance","Active option","Standby option","Hibernate option"]]
+    assert max(i["y"] for i in inputs)-min(i["y"] for i in inputs)<=1
+    assert max(i["height"] for i in inputs)-min(i["height"] for i in inputs)<=1
+    summary=panel.locator(".settings-group > summary").first
+    assert summary.evaluate("e=>getComputedStyle(e).listStyleType")== "none"
+    assert summary.evaluate("e=>getComputedStyle(e, '::before').width")=="7px"
     assert panel.get_by_label("Appearance",exact=True).input_value()=="ha"
     panel.get_by_label("Appearance",exact=True).select_option("dark")
     assert panel.get_attribute("appearance")=="dark"

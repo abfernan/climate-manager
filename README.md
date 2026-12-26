@@ -2,11 +2,11 @@
 
 A local, configurable control and analytics layer for multi-zone heat pump systems. It works with existing Home Assistant climate entities and temperature sensor mappings; it does not replace ESPHome or change its firmware.
 
-**Version 0.2.0 is a commissioning pilot and a configuration UX/reliability update.** The initial operating mode is Monitor Only, and all imported/new head units start disabled unless explicitly enabled. The release is not yet tested on a live Home Assistant installation. Use it to observe and validate policies before allowing setpoint writes. It is not equipment protection, a freeze-protection system, or a replacement for manufacturer controls.
+**Version 0.2.2 is a commissioning pilot with measured energy activity diagnostics.** The initial operating mode is Monitor Only, and all imported/new head units start disabled unless explicitly enabled. The release is not yet tested on a live Home Assistant installation. Use it to observe and validate policies before allowing setpoint writes. It is not equipment protection, a freeze-protection system, or a replacement for manufacturer controls.
 
 ## Install with HACS
 
-The repository owner should publish the root of this project to a **public** GitHub repository, then create a tag/release named `v0.2.0`. Do not publish your household configuration, exported histories, database files, tokens or Home Assistant backups.
+The repository owner should publish the root of this project to a **public** GitHub repository, then create a tag/release named `v0.2.2`. Do not publish your household configuration, exported histories, database files, tokens or Home Assistant backups.
 
 ### First publish (Git and GitHub CLI)
 
@@ -17,9 +17,9 @@ gh auth login
 python prepare_repository.py GITHUB_USERNAME
 git init -b main
 git add .
-git commit -m "Climate Manager 0.2.0"
+git commit -m "Climate Manager 0.2.2"
 gh repo create GITHUB_USERNAME/climate-manager --public --source=. --remote=origin --push
-gh release create v0.2.0 --title "Climate Manager 0.2.0" --notes-file CHANGELOG.md
+gh release create v0.2.2 --title "Climate Manager 0.2.2" --notes-file CHANGELOG.md
 ```
 
 The metadata preparation script only edits the manifest's documentation, issue tracker and code owner. It never logs in or uploads. Review the repository and select a license before public redistribution. Alternatively create an empty repository at https://github.com/new and upload the extracted contents while preserving the directory structure, then create a release using GitHub's Releases page. HACS requires the component to be in `custom_components/climate_manager/`, not nested one level deeper.
@@ -28,23 +28,26 @@ The metadata preparation script only edits the manifest's documentation, issue t
 
 1. Open HACS, use the upper-right menu > Custom repositories.
 2. Paste the GitHub repository URL, choose Integration, Add.
-3. Find Climate Manager and download version 0.2.0.
+3. Find Climate Manager and download version 0.2.2.
 4. Restart Home Assistant.
 5. Settings > Devices & services > Add integration > Climate Manager.
 6. Open **Climate Manager** in the Home Assistant sidebar (administrator only). If not visible, refresh your browser.
 
 HACS reference: https://hacs.xyz/docs/faq/custom_repositories/ and https://hacs.xyz/docs/publish/integration/
 
-### Upgrade from 0.1.x
+### Upgrade from 0.1.x or 0.2.x
 
-Before updating, download a private configuration backup and make a normal Home Assistant backup. Upload the new repository contents to your existing GitHub repository without removing its license; create release `v0.2.0`. Install the update through HACS and restart Home Assistant. Reload the browser. This release uses the same configuration schema and storage paths: do not delete or recreate the integration, and do not re-import the policy unless restoring a backup.
+Before updating, download a private configuration backup and make a normal Home Assistant backup. Upload the new repository contents to your existing GitHub repository without removing its license; create release `v0.2.2`. Install the update through HACS and restart Home Assistant. Reload the browser. This release uses the same configuration schema and storage paths: do not delete or recreate the integration, and do not re-import the policy unless restoring a backup.
 
 - **Equipment → Head assignments** shows individual and bulk assignment. Save, then check the Overview's connected-head counts. Missing physical associations are deliberately not guessed.
 - Expand an indoor head to see room-specific approved presence sources, additional coverings and opening sensors. The room comes from Home Assistant, or use the room override. Existing selections remain visible for review. Floor names are discovered from HA unless overridden.
 - An optional outdoor temperature override takes precedence; otherwise the integration looks for fresh built-in outdoor sensors belonging to assigned heads, then a configured weather entity. The Overview shows source and age. No fresh reading is displayed as unknown.
 - **Settings → General → Appearance** defaults to Follow Home Assistant. Light and Dark are optional and saved with the configuration. Controller settings are grouped with searchable help. Environment and ERV lists use searchable selectors with explicit Add.
 - **Data & History → Import configuration** offers Merge (keep existing matching records, import compatible missing records and additional telemetry entities) or Replace (replace the draft). Both are previewed and use Monitor Only; Save changes is still required. A merge does not overwrite your existing mappings or settings.
-- Energy today shows sampled total heat-pump power, actual cumulative-meter differences, known interval coverage, and gaps. It is not an estimate of per-room energy.
+- Energy today shows sampled total heat-pump power and each compressor's measured consumption since local midnight using recorded cumulative-meter differences. Interval coverage identifies partial readings; an unavailable interval is never counted as zero. Existing compatible five-minute history is reused. It is not an estimate of per-room energy.
+- **Overview → Energy by reported head activity** compares each heat pump's observed active, all-idle, all-off, idle + off, other, changed, and unknown energy. Choose Today, Yesterday, or Last 7 calendar days (including today). The table reports measured coverage and idle share of measured energy. Select a heat pump for mean interval power and a scatter plot of idle/off interval watts versus outdoor temperature. The plot needs valid outdoor readings at both endpoints.
+- Attribution uses adjacent five-minute counter deltas, both historical head snapshots and recorded head transitions. Membership or configuration changes and insufficient evidence stay unknown; observed changes stay mixed. Known zero consumption is different from missing data. Old compatible telemetry is reused, but periods before head assignment or retained transitions may be incomplete; snapshot attribution is approximate, not a compressor-runtime measurement or a diagnosis of a particular heater. New snapshots record the meter identity and expected head IDs; known meter changes suppress counter subtraction.
+- Each compressor shows the current unweighted average and median of fresh, accepted indoor temperatures from its assigned heads, in °F. Missing readings are excluded and the valid/assigned head count is shown. Uses the same physical-sensor and permitted internal-fallback rules as the controller.
 - Background polling no longer replaces configuration drafts. The save response includes revision, assigned count, and server-side elapsed time. No measured performance claim is made for a live HA installation.
 
 ## Commissioning
