@@ -2,11 +2,11 @@
 
 A local, configurable control and analytics layer for multi-zone heat pump systems. It works with existing Home Assistant climate entities and temperature sensor mappings; it does not replace ESPHome or change its firmware.
 
-**Version 0.2.2 is a commissioning pilot with measured energy activity diagnostics.** The initial operating mode is Monitor Only, and all imported/new head units start disabled unless explicitly enabled. The release is not yet tested on a live Home Assistant installation. Use it to observe and validate policies before allowing setpoint writes. It is not equipment protection, a freeze-protection system, or a replacement for manufacturer controls.
+**Version 0.3.2 is a commissioning pilot with report-aware sensor mappings and measured energy activity diagnostics.** The initial operating mode is Monitor Only, and all imported/new head units start disabled unless explicitly enabled. The release is not yet tested on a live Home Assistant installation. Use it to observe and validate policies before allowing setpoint writes. It is not equipment protection, a freeze-protection system, or a replacement for manufacturer controls.
 
 ## Install with HACS
 
-The repository owner should publish the root of this project to a **public** GitHub repository, then create a tag/release named `v0.2.2`. Do not publish your household configuration, exported histories, database files, tokens or Home Assistant backups.
+The repository owner should publish the root of this project to a **public** GitHub repository, then create a tag/release named `v0.3.2`. Do not publish your household configuration, exported histories, database files, tokens or Home Assistant backups.
 
 ### First publish (Git and GitHub CLI)
 
@@ -19,7 +19,7 @@ git init -b main
 git add .
 git commit -m "Climate Manager 0.2.2"
 gh repo create GITHUB_USERNAME/climate-manager --public --source=. --remote=origin --push
-gh release create v0.2.2 --title "Climate Manager 0.2.2" --notes-file CHANGELOG.md
+gh release create v0.3.0 --title "Climate Manager 0.2.2" --notes-file CHANGELOG.md
 ```
 
 The metadata preparation script only edits the manifest's documentation, issue tracker and code owner. It never logs in or uploads. Review the repository and select a license before public redistribution. Alternatively create an empty repository at https://github.com/new and upload the extracted contents while preserving the directory structure, then create a release using GitHub's Releases page. HACS requires the component to be in `custom_components/climate_manager/`, not nested one level deeper.
@@ -37,7 +37,7 @@ HACS reference: https://hacs.xyz/docs/faq/custom_repositories/ and https://hacs.
 
 ### Upgrade from 0.1.x or 0.2.x
 
-Before updating, download a private configuration backup and make a normal Home Assistant backup. Upload the new repository contents to your existing GitHub repository without removing its license; create release `v0.2.2`. Install the update through HACS and restart Home Assistant. Reload the browser. This release uses the same configuration schema and storage paths: do not delete or recreate the integration, and do not re-import the policy unless restoring a backup.
+Before updating, download a private configuration backup and make a normal Home Assistant backup. Upload the new repository contents to your existing GitHub repository without removing its license; create release `v0.3.2`. Install the update through HACS and restart Home Assistant. Reload the browser. This release uses the same configuration schema and storage paths: do not delete or recreate the integration, and do not re-import the policy unless restoring a backup.
 
 - **Equipment → Head assignments** shows individual and bulk assignment. Save, then check the Overview's connected-head counts. Missing physical associations are deliberately not guessed.
 - Expand an indoor head to see room-specific approved presence sources, additional coverings and opening sensors. The room comes from Home Assistant, or use the room override. Existing selections remain visible for review. Floor names are discovered from HA unless overridden.
@@ -114,3 +114,110 @@ node tests/test_panel.mjs
 ```
 
 These checks cover standalone policy, equipment discovery, storage, source syntax and frontend draft/save callback regression logic using a minimal DOM adapter. Optional browser smoke test: install Playwright and Chromium, then run `python tests/frontend_smoke.py` (set CHROMIUM_PATH to a custom executable if needed). Visual rendering and live HA/HACS/equipment acceptance remain pending.
+
+## v0.3.0 — report-aware sensor mappings
+
+Existing head selections, profile assignments, settings, telemetry and operating
+mode are preserved. Under Equipment, select the original physical temperature
+and humidity sensors, or leave them blank to use the existing remote alias's
+`source_entity_id`. Climate Manager discovers matching Zigbee Sensor Monitor
+entities by registry identity (IEEE/endpoint/cluster) or the monitor's
+`source_entity_id`. Renamed monitor entities are supported; ambiguous matches are
+not guessed. No sensor remapping is required if existing physical selections are
+correct. The existing remote-temperature/humidity integration and ESPHome numeric
+aliases are not modified.
+
+Overview and Equipment show separate measurement ages, true Zigbee report vs HA
+state basis, linked monitor entity, last reporting interval, session report count,
+and activity age for each measurement source. A separate 61-minute report-gap warning (configurable) flags a late Zigbee measurement without invalidating it. Humidity and device activity have
+their own configurable limits (120 and 90 minutes by default); the existing
+temperature freshness limit is unchanged. Device activity is only evidence of
+connectivity. It never renews temperature/humidity timestamps. If a matching
+monitor exists but is unavailable, Climate Manager does not substitute a fresh
+HA entity timestamp; it uses its established internal fallback policy where
+explicitly permitted. An otherwise unmonitored sensor retains the prior HA-state
+freshness approach (not proof of a radio report). Both monitor and Climate Manager
+freshness limits apply; the tighter one wins.
+
+Five-minute head samples now include the independent measurement diagnostics,
+so stale humidity is null rather than an old value. Report counts are monitor
+session counts, not lifetime totals. No new Zigbee commands or polling are made.
+
+### Optional ESPHome handoff (not automatically enabled)
+
+For each head, two new text-valued HA sensor entities expose the report payload.
+Find their actual entity IDs under Equipment → Resolved sensor mappings.
+These are distinct from existing aliases and can coexist with them.
+The state is `epoch_seconds,session_report_count,native_value`, where the
+temperature is Celsius and humidity is percent. It changes even if a genuine
+report has the same numeric value, but never adds a synthetic heartbeat. The
+state is `invalid` when unavailable, stale, unmonitored, ambiguous or unmapped.
+Payload entities are read-only, including in Monitor Only; no ESPHome or climate
+service is called by this transport. A removed head's existing payload entities
+become invalid and can be removed via HA once no longer needed.
+
+Do not switch the head units to these entities until the receiver is updated
+and tested. The ESPHome receiver must parse the payload as text, validate its
+absolute UTC timestamp using a synchronized clock, reject expired/invalid data,
+and not reset measurement age merely because an old payload is delivered again
+after reconnect. It should pass the native Celsius value to the remote temperature
+API and separately maintain the head-unit echo interval, bounded by the actual
+measurement freshness limit. Existing input entities and firmware continue to work
+unchanged until you explicitly migrate them. Start with one head in a controlled
+test. No firmware was modified or compiled in this release.
+
+
+## v0.3.1 — Sensors tab
+
+Open **Sensors** for a read-only overview of every discovered Zigbee Sensor
+Monitor measurement endpoint, including sensors not mapped to a head, plus any
+explicitly mapped HA-only sources. The tab shows device metadata, battery and
+RSSI/LQI if exposed in Home Assistant, measurement status and age, effective
+freshness limit, activity age, latest interval, report count, head assignment
+and the actual registered payload entity's valid/invalid state. Signal values
+are last exposed values, not a radio scan. Reporting configuration is explicitly
+not probed; the tab does not send Zigbee commands.
+
+With telemetry enabled, the new diagnostics collect consecutive actual report
+intervals, late/invalid report counts, average, median, max, nearest-rank P95/P99
+and sampled freshness percentage for the latest 24 hours of this Climate Manager
+session (bounded to 20,000 points per channel). No historical events are backfilled,
+and stats restart after an integration reload/restart. Missing events and monitor
+counter resets are not joined into an interval. Freshness percentage is the share
+of observed controller evaluations that found a usable measurement, not exact
+continuous time coverage. Report statistics are diagnostic and do not change
+control. Monitor's configured freshness limit is applied even before its next
+diagnostic refresh, at the next Climate Manager evaluation.
+
+Upgrade sequence: keep existing ESPHome aliases untouched; install/upgrade
+Climate Manager, verify the Sensors tab and per-head mappings, then separately
+migrate a single ESPHome head to the new text payload subscription. Never point
+the existing numeric ESPHome temperature sensor at the text payload entity.
+Verify timestamp validation, invalid handling and external sensor fallback
+before migrating the remaining heads. No new firmware is required to use the
+Sensors tab. No existing HA numeric alias or ESPHome config is overwritten.
+
+
+## v0.3.2 — Numeric ESPHome push (recommended)
+
+The optional text payload approach is superseded by direct numeric push.
+Climate Manager checks the actual monitored report age and calls a selected
+ESPHome `report_temperature` action with `current_temperature_C` (float)
+and optionally `report_humidity` with `current_humidity_pct` (float).
+No timestamp or sequence data is sent to the head. The relay pushes on real
+reports (even unchanged values) or once every 60 s (five-second scheduler
+resolution). The relay freshness cap defaults to 75 minutes; the tighter
+measurement/monitor timeout wins. Missing/stale/unverified measurements stop
+delivery. Service errors retry no faster than 15 seconds. Delivery state and
+last successful service call are shown in Equipment and the Sensors tab and
+included in head samples. A successful HA call is not proof of unit acceptance.
+
+Master and per-head switches are both off by default, and no action is
+automatically assigned. Monitor Only still prevents setpoint policy writes;
+explicit enabled sensor delivery operates independently. Paused stops both.
+Existing aliases and mappings remain unchanged. Restore disables the master.
+The new settings are additive and existing configurations remain compatible.
+
+See [ESPHome numeric-report migration](docs/esphome-sensor-push.md) for the
+shared YAML edits and one-head migration and rollback procedure. No ESPHome
+configuration has been compiled against your deployed firmware in this release.

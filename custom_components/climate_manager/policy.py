@@ -30,7 +30,8 @@ SETTINGS = {
     "ramp_enabled":True,"ramp_threshold_f":3,"ramp_step_f":2,"ramp_interval_minutes":30,
     "ramp_max_minutes":240,"ramp_allow_internal":True,
     "ramp_on_schedule":True,"ramp_on_occupancy":True,"ramp_on_special":True,"ramp_on_home_state":True,
-    "stale_minutes":120,"occupancy_grace_minutes":30,"meter_stale_minutes":30,
+    "stale_minutes":120,"humidity_stale_minutes":120,"activity_stale_minutes":90,"report_gap_warning_minutes":61,"occupancy_grace_minutes":30,"meter_stale_minutes":30,
+    "sensor_push_master":False,"sensor_push_interval_seconds":60,"sensor_push_freshness_minutes":75,"sensor_push_on_report":True,
     "telemetry_enabled":True,"occupancy_telemetry":True,"weather_telemetry":True,
     "cover_telemetry":True,"energy_telemetry":True,"erv_telemetry":True,
     "retention_5m_days":90,"retention_hourly_days":730,"retention_events_days":90,
@@ -38,8 +39,9 @@ SETTINGS = {
     "adaptive_recovery_enabled":False,"demand_management_enabled":False,
 }
 OVERRIDES = ("ramp_enabled","ramp_threshold_f","ramp_step_f","ramp_interval_minutes",
-             "ramp_max_minutes","ramp_allow_internal","stale_minutes","occupancy_grace_minutes",
-             "manual_duration_minutes","manual_next_schedule","manual_detection","manual_reset_expiry")
+             "ramp_max_minutes","ramp_allow_internal","stale_minutes","humidity_stale_minutes","activity_stale_minutes","report_gap_warning_minutes","occupancy_grace_minutes",
+             "manual_duration_minutes","manual_next_schedule","manual_detection","manual_reset_expiry",
+             "sensor_push_interval_seconds","sensor_push_freshness_minutes","sensor_push_on_report")
 def default_config():
     profiles=[]
     ids=[p["id"] for p in PERIODS]+["standby","hibernate"]
@@ -181,9 +183,9 @@ def assert_temp(v):
 def validate_settings(s,partial=False):
     bounds={"evaluation_seconds":(15,300),"startup_grace_seconds":(30,600),"command_spacing_seconds":(3,60),
       "manual_duration_minutes":(0,10080),"ramp_threshold_f":(1,15),"ramp_step_f":(1,5),"ramp_interval_minutes":(5,180),
-      "ramp_max_minutes":(30,1440),"stale_minutes":(5,1440),"occupancy_grace_minutes":(0,240),"meter_stale_minutes":(5,1440),
+      "ramp_max_minutes":(30,1440),"stale_minutes":(5,1440),"humidity_stale_minutes":(5,1440),"activity_stale_minutes":(5,1440),"report_gap_warning_minutes":(5,1440),"occupancy_grace_minutes":(0,240),"meter_stale_minutes":(5,1440),
       "retention_5m_days":(1,730),"retention_hourly_days":(1,3650),"retention_events_days":(1,730),
-      "storage_limit_mb":(64,10000),"discovery_hours":(1,168)}
+      "storage_limit_mb":(64,10000),"discovery_hours":(1,168),"sensor_push_interval_seconds":(15,240),"sensor_push_freshness_minutes":(5,1440)}
     for k,v in s.items():
         if k not in SETTINGS or (partial and k not in OVERRIDES):raise ValueError(f"Unknown setting: {k}")
         if isinstance(SETTINGS[k],bool):
@@ -200,6 +202,9 @@ def validate_config(c):
     if c.get("home_state") not in ("active","standby","hibernate"):raise ValueError("Invalid Home State")
     if set(c["home_options"])!={"active","standby","hibernate"} or len(set(c["home_options"].values()))!=3:raise ValueError("Home State option mappings must be distinct")
     assert_entity(c.get("home_state_entity"),"input_select")
+    # Additive migration for v0.2.x backups and saved configs. Preserve legacy choices.
+    for k in ("humidity_stale_minutes","activity_stale_minutes","report_gap_warning_minutes","sensor_push_master","sensor_push_interval_seconds","sensor_push_freshness_minutes","sensor_push_on_report"):
+        c["settings"].setdefault(k, SETTINGS[k])
     validate_settings(c["settings"])
     for field in ("periods","profiles","specials","pumps","heads"):
         items=c[field]
@@ -236,6 +241,7 @@ def validate_config(c):
         meter=p.get("energy_entity")
         if meter and meter in used_meters:raise ValueError("Energy meter assigned to more than one heat pump")
         if meter:used_meters.add(meter)
+    used_actions=set()
     for h in c["heads"]:
         assert_entity(h["entity_id"],"climate",False)
         if h["entity_id"] in heads:raise ValueError("Climate entity assigned twice")
@@ -243,6 +249,16 @@ def validate_config(c):
         if h.get("profile") not in profiles or h.get("pump","") not in pumps|{""}:raise ValueError(f"{h['name']}: invalid profile or pump")
         if type(h["enabled"]) is not bool or type(h.get("occupancy_approved",False)) is not bool:raise ValueError("Invalid head options")
         for f in ("temperature_entity","humidity_entity"):assert_entity(h.get(f),"sensor")
+        h.setdefault("sensor_push_enabled",False)
+        if type(h["sensor_push_enabled"]) is not bool:raise ValueError("Invalid sensor push option")
+        for kind in ("temperature","humidity"):
+            k=kind+"_push_action";h.setdefault(k,"");action=h[k]
+            if not isinstance(action,str) or (action and not re.fullmatch(r"esphome\.[a-z0-9_]+_report_"+kind,action)):
+                raise ValueError("Use an ESPHome report_"+kind+" action")
+            if action and action in used_actions:raise ValueError("ESPHome report action assigned to more than one head")
+            if action:used_actions.add(action)
+        if h["sensor_push_enabled"] and not h["temperature_push_action"] and not h["humidity_push_action"]:
+            raise ValueError("Select at least one ESPHome report action before enabling sensor delivery")
         for f in ("internal_entity","standby_entity","defrost_entity","preheat_entity"):assert_entity(h.get(f),"binary_sensor")
         for f,domain in (("occupancy_entities","binary_sensor"),("cover_entities","cover"),("opening_entities","binary_sensor")):
             for e in h.get(f,[]):assert_entity(e,domain,False)

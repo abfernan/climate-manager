@@ -1,3 +1,26 @@
+# 0.3.2 — Numeric ESPHome delivery
+
+- Opt-in verified numeric temperature and humidity actions, periodic or on report.
+- Configurable 75-minute delivery cap; stale/unverified reports suspend pushes.
+- Independent per-head configuration and master enable; Paused stops delivery.
+- Delivery diagnostics and ESPHome migration guide. No existing alias changes.
+
+# 0.3.1 — Sensors tab
+
+- Show all discovered monitor channels and mapped HA-only sources, with device metadata and actual payload status.
+- Passive session report interval statistics, overdue counts, and sampled freshness coverage; no radio probes.
+- Enforce the tighter monitor/Climate Manager cutoff without waiting for the monitor's next refresh.
+- Sensors tab search and attention filter, automatic local refresh.
+
+# 0.3.0 — report-aware sensor mappings
+
+- Resolve physical sensor mappings to actual Zigbee report entities; preserve existing selections.
+- Independent temperature, humidity and device activity ages and diagnostics.
+- Actual report payload transport per configured head, opt-in on ESPHome; no existing alias replacement.
+- Record measurement diagnostics and exclude stale humidity from analytics.
+- Additive config migration for humidity and device activity thresholds.
+- Separate configurable 61-minute report-gap warning (diagnostic only).
+
 # 0.2.2 — measured energy activity diagnostics
 
 - Overview compares measured energy by reported head activity across heat pumps. Today, Yesterday and Last 7 calendar days.

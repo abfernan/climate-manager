@@ -10,9 +10,10 @@ const node = (tag, text, cls) => {
 const id = prefix => prefix+"_"+(globalThis.crypto?.randomUUID?.() || (Date.now().toString(16)+Math.random().toString(16).slice(2))).replaceAll("-","").slice(-12);
 const when = n=>n ? new Date(n*1000).toLocaleString() : "Indefinite";
 const titleCase = s=>s.replaceAll("_"," ").replace(/\b\w/g,x=>x.toUpperCase());
+const ageLabel = n=>Number.isFinite(n)?n.toFixed(1)+" min":"—";
 const SETTINGS = {
   evaluation_seconds:["Evaluation interval (seconds)","Checks policies, occupancy, expiry and sensor freshness. Actual timer resolution is 15 seconds."],
-  startup_grace_seconds:["Startup/configuration grace (seconds)","No HVAC writes during the grace period after restart or configuration save."],
+  startup_grace_seconds:["Startup/configuration grace (seconds)","No automatic HVAC setpoint writes during the grace period. Opted-in sensor delivery is separate."],
   command_spacing_seconds:["Group command spacing (seconds)","Minimum time between writes; at most one head receives a command per evaluation."],
   manual_detection:["Detect manual setpoint changes","Changes separated from recent controller commands can become temporary overrides. Detection is conservative and not perfect."],
   manual_duration_minutes:["Manual override duration (minutes)","0 means until cancelled. Overrides are effective only in Active."],
@@ -29,8 +30,15 @@ const SETTINGS = {
   ramp_on_occupancy:["Ramp occupancy changes","Gradual transitions for occupancy comfort."],
   ramp_on_special:["Ramp Special Schedules","Gradual transitions for temporary schedules."],
   ramp_on_home_state:["Ramp away-state changes","Gradual transitions for Standby or Hibernate decisions."],
-  stale_minutes:["Temperature freshness (minutes)","Checks last report of the physical source, not the mapped alias heartbeat."],
+  stale_minutes:["Temperature freshness (minutes)","Checks true temperature reports when a Zigbee monitor is linked; otherwise uses HA state timestamp. Monitor timeout may be tighter."],
+  humidity_stale_minutes:["Humidity freshness (minutes)","Independent humidity timeout. Other messages never renew a measurement."],
+  activity_stale_minutes:["Zigbee connectivity observation (minutes)","Classify recent or quiet device activity. This does not renew temperature or humidity freshness."],
+  report_gap_warning_minutes:["Report gap warning (minutes)","Diagnostic warning for real Zigbee reports beyond the expected interval. Does not invalidate measurements or change control."],
   occupancy_grace_minutes:["Vacancy delay (minutes)","Retain occupied state after approved sensors report OFF; unknown sensors remain unknown."],
+  sensor_push_master:["Enable ESPHome sensor delivery","Master opt-in for direct numeric sensor pushes. In Monitor Only, setpoints are still untouched; enabled sensor delivery is independent. Paused stops delivery."],
+  sensor_push_interval_seconds:["Sensor push interval (seconds)","Resend a verified usable reading via the configured ESPHome action. Timer resolution is five seconds."],
+  sensor_push_freshness_minutes:["Sensor push freshness limit (minutes)","Maximum age of a verified report; a tighter monitor or head freshness limit always wins."],
+  sensor_push_on_report:["Push immediately on real reports","Send on a fresh measurement event even if its numeric value did not change."],
   telemetry_enabled:["Collect telemetry","Collection continues in Monitor Only and Paused. Disable to suspend new analytics writes."],
   occupancy_telemetry:["Occupancy telemetry","Include occupancy observations and classified presence transitions."],
   weather_telemetry:["Weather/environment telemetry","Collect selected weather, outdoor conditions, sun and environment entities."],
@@ -51,7 +59,8 @@ const SETTINGS_GROUPS = [
   ["Gradual recovery","Configure demand-increasing temperature transitions.",["ramp_enabled","ramp_threshold_f","ramp_step_f","ramp_interval_minutes","ramp_max_minutes","ramp_on_schedule","ramp_on_occupancy","ramp_on_special","ramp_on_home_state"]],
   ["Manual overrides","Choose when control returns to the schedule.",["manual_detection","manual_duration_minutes","manual_next_schedule","manual_cancel_on_away","manual_reset_expiry"]],
   ["Occupancy","Comfort after detected presence.",["occupancy_grace_minutes"]],
-  ["Safeguards","Freshness and equipment command limits.",["stale_minutes","ramp_allow_internal","meter_stale_minutes","startup_grace_seconds","command_spacing_seconds"]],
+  ["Safeguards","Freshness and equipment command limits.",["stale_minutes","humidity_stale_minutes","activity_stale_minutes","report_gap_warning_minutes","ramp_allow_internal","meter_stale_minutes","startup_grace_seconds","command_spacing_seconds"]],
+  ["ESPHome sensor delivery","Opt-in numeric temperature/humidity push; separate from climate policy.",["sensor_push_master","sensor_push_interval_seconds","sensor_push_freshness_minutes","sensor_push_on_report"]],
   ["Data collection","Choose which read-only observations are retained.",["telemetry_enabled","occupancy_telemetry","weather_telemetry","cover_telemetry","energy_telemetry","erv_telemetry"]],
   ["Data retention & storage","Set the database budget and retention windows.",["retention_5m_days","retention_hourly_days","retention_events_days","storage_limit_mb"]],
   ["Advanced","Controller evaluation and registry discovery.",["evaluation_seconds","discovery_hours"]],
@@ -73,7 +82,7 @@ function mergeConfig(current,incoming){
       if(key==="specials"&&!item.profiles.every(p=>out.profiles.some(x=>x.id===p))){skipped++;continue;}
       if(key==="pumps"&&item.energy_entity&&out.pumps.some(p=>p.energy_entity===item.energy_entity)){skipped++;continue;}
       if(key==="heads"&&(!out.profiles.some(p=>p.id===item.profile)||(item.pump&&!out.pumps.some(p=>p.id===item.pump)))){skipped++;continue;}
-      out[key].push(clone(item));n++;
+      out[key].push(key==="heads"?{...clone(item),sensor_push_enabled:false}:clone(item));n++;
     }
     notes.push(titleCase(key)+": "+n+" added, "+retained+" matching records kept"+(skipped?", "+skipped+" skipped (incompatible references)":""));
   }
@@ -81,7 +90,7 @@ function mergeConfig(current,incoming){
   out.operating_mode="monitor";return {config:out,notes};
 }
 class ClimateManagerPanel extends HTMLElement {
-  constructor(){super();this.attachShadow({mode:"open"});this.tab="Overview";this.data=null;this.draft=null;this.dirty=false;this.busy=false;this.error="";this.notice="";this.history=[];this.epoch=0;this.expanded=new Set();this.selectedHeads=new Set();this.optsCache=new Map();this.energy=null;this.energyError=false;this.pumpEnergyViews=new Map();this.analysisPeriod="today";this.analysisData=null;this.analysisPump="";this.analysisToken=0;}
+  constructor(){super();this.attachShadow({mode:"open"});this.tab="Overview";this.data=null;this.draft=null;this.dirty=false;this.busy=false;this.error="";this.notice="";this.history=[];this.epoch=0;this.expanded=new Set();this.selectedHeads=new Set();this.optsCache=new Map();this.energy=null;this.energyError=false;this.pumpEnergyViews=new Map();this.analysisPeriod="today";this.analysisData=null;this.analysisPump="";this.analysisToken=0;this.sensorData=null;this.sensorLoading=false;this.sensorError="";this.sensorFilter="";this.sensorOnlyIssues=false;}
   set hass(h){this._hass=h;if(this.isConnected&&!this.data&&!this.busy)this.load();}
   set narrow(v){this._narrow=v;}
   set panel(v){this._panel=v;}
@@ -100,9 +109,11 @@ class ClimateManagerPanel extends HTMLElement {
     try{this.accept(await this.ws("get"),!keepDraft||!this.draft);this.startTimer();}
     catch(e){this.error=e.message||String(e);}finally{this.busy=false;this.render();}
     if(this.tab==="Overview")this.loadEnergy();
+    if(this.tab==="Sensors")this.loadSensors();
   }
   startTimer(){if(!this.timer)this.timer=setInterval(()=>this.refreshStatus(),30000);}
   async refreshStatus(){
+    if(this.tab==="Sensors"){this.loadSensors();return;}
     // A live response must never replace a draft or invalidate the objects bound to a form.
     if(!this.isConnected||this.busy||this.dirty||this.tab!=="Overview"||this.polling)return;
     const epoch=this.epoch;this.polling=true;
@@ -119,7 +130,15 @@ class ClimateManagerPanel extends HTMLElement {
     try{const data=await this.ws("energy_overview");if(this.isConnected&&epoch===this.epoch&&this.tab==="Overview"&&!this.dirty&&!this.busy){this.energy=data;this.energyError=false;this.updateEnergy();}}
     catch{if(this.isConnected&&epoch===this.epoch&&this.tab==="Overview"&&!this.dirty&&!this.busy){this.energy=null;this.energyError=true;this.updateEnergy();}}finally{this.energyLoading=false;}
   }
-  changeTab(t){if(this.tab===t)return;this.tab=t;this.epoch++;this.render();if(t==="Overview")this.loadEnergy();}
+  async loadSensors(){
+    if(!this.isConnected||this.tab!=="Sensors"||this.sensorLoading||this.busy)return;
+    this.sensorLoading=true;const epoch=this.epoch;
+    try{const data=await this.ws("sensor_overview");
+      if(this.isConnected&&this.tab==="Sensors"&&epoch===this.epoch){this.sensorData=data;this.sensorError="";}
+    }catch(e){if(this.tab==="Sensors"&&epoch===this.epoch)this.sensorError=e.message||String(e);}
+    finally{this.sensorLoading=false;if(this.isConnected&&this.tab==="Sensors"&&epoch===this.epoch)this.render();}
+  }
+  changeTab(t){if(this.tab===t)return;this.tab=t;this.epoch++;this.render();if(t==="Overview")this.loadEnergy();if(t==="Sensors")this.loadSensors();}
   mark(){this.dirty=true;this.epoch++;if(this.badge)this.badge.textContent="Unsaved changes";if(this.saveBtn)this.saveBtn.disabled=false;}
   async run(fn,label="Working…"){
     if(this.busy)return;
@@ -130,10 +149,12 @@ class ClimateManagerPanel extends HTMLElement {
     catch(e){this.error=e.message||String(e);}
     finally{this.busy=false;this.render();}
     if(this.tab==="Overview")this.loadEnergy();
+    if(this.tab==="Sensors")this.loadSensors();
   }
   async save(){
     if(!this.dirty||this.busy)return;
     if(this.draft.operating_mode==="managed"&&this.data.config.operating_mode!=="managed"&&!window.confirm("Enable experimental HVAC setpoint writes? First review Monitor Only decisions and disable competing automations. Only enabled heads will be managed."))return;
+    if(this.draft.settings?.sensor_push_master&&!this.data.config.settings?.sensor_push_master&&!window.confirm("Enable actual ESPHome sensor delivery for opted-in heads? Confirm the ESPHome report actions and temperature source are installed. Setpoint policy is unchanged."))return;
     const snapshot=clone(this.draft);
     await this.run(async()=>{
       const saved=await this.ws("save",{config:snapshot,revision:snapshot.revision});
@@ -249,6 +270,7 @@ class ClimateManagerPanel extends HTMLElement {
       .error,.info{padding:12px;border-radius:10px;margin:10px 0;white-space:pre-wrap}.error{color:var(--error-color,#dc5555);background:#ef444415;border:1px solid #ef444450}.info{background:#16a34a10;border:1px solid #16a34a40}
       details{border-top:1px solid var(--cm-line);padding:12px 0} summary{font-weight:650;cursor:pointer;list-style:none;display:flex;align-items:center;gap:11px;padding:3px 0;overflow-wrap:anywhere;min-width:0} summary::-webkit-details-marker{display:none} summary::marker{content:""} summary::before{content:"";display:block;flex:0 0 7px;width:7px;height:7px;box-sizing:border-box;border-right:2px solid currentColor;border-bottom:2px solid currentColor;margin:0 3px;transform:rotate(-45deg);opacity:.8} details[open]>summary{margin-bottom:6px} details[open]>summary::before{transform:rotate(45deg)}.detail-content{padding-top:4px}.row{display:flex;gap:9px;align-items:center;flex-wrap:wrap}
       table{width:100%;border-collapse:collapse;font-size:13px}td,th{border-bottom:1px solid var(--cm-line);padding:8px;text-align:left;vertical-align:middle}th{color:var(--cm-muted);font-weight:600}td input[type=number]{width:85px} .scroll{overflow:auto}td select{min-width:130px}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--cm-soft);padding:10px;border-radius:8px}.chart-grid{stroke:var(--cm-line);stroke-width:.8}.chart-text{fill:var(--cm-muted);font-size:10px}.chart-line{stroke:var(--cm-chart);stroke-width:2.4;stroke-linejoin:round;stroke-linecap:round}.chart-dot{fill:var(--cm-chart)}.analysis-controls{align-items:flex-end;gap:14px}.analysis-controls .field{min-width:190px}.analysis-controls>button{margin-bottom:9px}.activity-table td:not(:first-child),.activity-table th:not(:first-child){text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}.activity-table td:nth-child(2) small{display:block;font-size:10px}.activity-scatter{width:100%;max-height:320px;display:block;margin:10px 0}.scatter-key{width:10px;height:10px;border-radius:50%;display:inline-block}.scatter-key.idle{background:#e28d36}.scatter-key.off{background:#318fca}.scatter-key.idle_off{background:#9c79cc}.scatter-point.idle{fill:#e28d36}.scatter-point.off{fill:#318fca}.scatter-point.idle_off{fill:#9c79cc}.scatter-point{opacity:.77}.chart-labels{justify-content:space-between}.energy-chart{width:100%;max-height:230px;display:block}.schedule-strip{display:flex;min-height:40px;overflow:hidden;border-radius:10px;background:var(--cm-soft);margin:12px 0}.schedule-segment{border-right:1px solid var(--cm-card);padding:7px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;background:color-mix(in srgb,var(--cm-accent) 12%,var(--cm-soft));font-size:12px}.settings-group{border:1px solid var(--cm-line);border-radius:12px;margin:8px 0;padding:12px}.settings-group summary{padding:5px 4px}.settings-group small{display:block}
+      .sensor-device{border:1px solid var(--cm-line);border-radius:12px;padding:13px;margin:12px 0;overflow-wrap:anywhere}.sensor-channel{border-top:1px solid var(--cm-line);margin-top:12px;padding-top:8px}.sensor-metrics{grid-template-columns:repeat(auto-fit,minmax(min(100%,145px),1fr))}.sensor-metrics .metric strong{font-size:17px}
       @media(max-width:700px){.wrap{padding:13px}.grid{grid-template-columns:1fr}.grid.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.card{padding:14px}.metric strong{font-size:19px}.kpis .metric strong{font-size:19px}h1{font-size:24px}.pump-grid,.room-grid{grid-template-columns:1fr}.row>input[type=search]{flex:1}.schedule-segment{padding:7px 3px;font-size:10px}}
     `;root.append(style);const wrap=node("main",null,"wrap");root.append(wrap);
     const header=node("header");const head=node("div");head.append(node("h1","Climate Manager"),node("div","Local climate control · "+(this.data?"v"+this.data.version:"Loading"),"sub"));header.append(head,node("div",null,"grow"));
@@ -256,12 +278,73 @@ class ClimateManagerPanel extends HTMLElement {
     header.append(this.btn("Refresh",()=>{if(!this.dirty||window.confirm("Discard unsaved changes?"))this.load();}));
     this.saveBtn=this.btn("Save changes",()=>this.save(),"primary");this.saveBtn.disabled=!this.dirty||this.busy;header.append(this.saveBtn);wrap.append(header);
     if(this.error)wrap.append(node("div",this.error,"error"));if(this.notice)wrap.append(node("div",this.notice,"info"));if(!this.data||!this.draft){wrap.append(node("p","Waiting for Climate Manager…"));return;}
-    const nav=node("nav");for(const t of ["Overview","Equipment","Profiles & Schedule","Special Schedules","Settings","Simulator","Data & History","Help"]){nav.append(this.btn(t,()=>this.changeTab(t),this.tab===t?"active":""));}wrap.append(nav);
-    const renderer={"Overview":"overview","Equipment":"equipment","Profiles & Schedule":"profiles","Special Schedules":"specials","Settings":"settings","Simulator":"simulator","Data & History":"dataPage","Help":"help"}[this.tab];this[renderer](wrap);
+    const nav=node("nav");for(const t of ["Overview","Equipment","Sensors","Profiles & Schedule","Special Schedules","Settings","Simulator","Data & History","Help"]){nav.append(this.btn(t,()=>this.changeTab(t),this.tab===t?"active":""));}wrap.append(nav);
+    const renderer={"Overview":"overview","Equipment":"equipment","Sensors":"sensors","Profiles & Schedule":"profiles","Special Schedules":"specials","Settings":"settings","Simulator":"simulator","Data & History":"dataPage","Help":"help"}[this.tab];this[renderer](wrap);
+  }
+  sensors(parent){
+    const data=this.sensorData;
+    const top=this.section(parent,"Sensor health","Read-only temperature and humidity monitor diagnostics, including sources not assigned to any head.");
+    if(this.sensorError)top.append(node("p",this.sensorError,"error"));
+    if(!data){top.append(node("p",this.sensorLoading?"Loading sensor diagnostics…":"Waiting for sensor diagnostics…","muted"),this.btn("Refresh sensors",()=>this.loadSensors()));return;}
+    const devices=data.devices||[],measurements=devices.flatMap(d=>d.measurements);
+    const kpis=node("div",null,"grid kpis");
+    this.value(kpis,"Physical devices",devices.length);
+    this.value(kpis,"Measurement channels",measurements.length);
+    this.value(kpis,"Fresh channels",measurements.filter(m=>m.status==="fresh").length+" / "+measurements.length);
+    this.value(kpis,"Overdue / unavailable",measurements.filter(m=>m.overdue||m.status!=="fresh").length);
+    top.append(kpis);
+    const opt=data.monitor_options||{};
+    top.append(node("p","Monitor timeout: "+(opt.freshness_minutes??"Not configured")+" min · Local diagnostic refresh: "+(opt.refresh_seconds??"—")+" s · Report warning: "+data.warning_minutes+" min"));
+    top.append(node("small","Statistics: up to 24 hours of observations since "+when(data.since)+". Report intervals are calculated only between consecutive captured reports. Freshness % is the share of observed evaluations that were usable, not continuous uptime. Statistics reset on Climate Manager restart; no historical backfill."));
+    if(!data.telemetry_enabled)top.append(node("p","Telemetry disabled — new report statistics and freshness samples are paused.","warning-box"));
+    const controls=node("div",null,"row");const search=node("input");search.type="search";search.placeholder="Search devices or head units";search.value=this.sensorFilter;search.setAttribute("aria-label","Search sensors");
+    const issue=node("input");issue.type="checkbox";issue.checked=this.sensorOnlyIssues;const label=node("label",null,"check");label.append(issue,node("span","Needs attention only"));
+    controls.append(search,label,this.btn("Refresh sensors",()=>this.loadSensors()));top.append(controls);
+    const rows=node("div");top.append(rows);
+    const draw=()=>{
+      rows.replaceChildren();
+      const fmt=(n,suffix="")=>Number.isFinite(n)?n.toFixed(1)+suffix:"—";
+      const q=this.sensorFilter.toLowerCase().trim();
+      const visible=devices.filter(d=>(!q||[d.name,d.model,d.firmware,...d.measurements.flatMap(m=>[m.source_entity,m.monitor_entity,...m.heads.map(h=>h.name)])].filter(Boolean).join(" ").toLowerCase().includes(q))&&(!this.sensorOnlyIssues||d.measurements.some(m=>m.overdue||m.status!=="fresh")));
+      if(!visible.length){rows.append(node("p","No matching sensors.","muted"));return;}
+      for(const d of visible){
+        const box=node("article",null,"sensor-device");rows.append(box);
+        const head=node("div",null,"row");head.append(node("h3",d.name||"Unnamed sensor"),node("span",d.model||"Unknown model","pill"),node("span","Firmware: "+(d.firmware||"—"),"muted"));box.append(head);
+        const meta=node("div",null,"row");
+        meta.append(node("span","Battery: "+fmt(d.battery,"%")),node("span","RSSI: "+fmt(d.rssi," dBm")),node("span","LQI: "+fmt(d.lqi)),node("span","Reporting configuration: not probed","muted"));box.append(meta);
+        for(const m of d.measurements){
+          const u=m.kind==="temperature"?" °F":" %";
+          const line=node("div",null,"sensor-channel");box.append(line);
+          const header=node("div",null,"row");header.append(node("h4",titleCase(m.kind)+(m.endpoint!=null?" · EP "+m.endpoint:"")),node("span",m.overdue?"Overdue · "+titleCase(m.status):titleCase(m.status),m.status!=="fresh"||m.overdue?"pill conflict":"pill"),node("span",m.basis==="zigbee_report"?"Actual Zigbee report":"HA state timestamp","muted"));line.append(header);
+          const metrics=node("div",null,"grid sensor-metrics");
+          this.value(metrics,"Measurement",fmt(m.value,u));this.value(metrics,"Report age",ageLabel(m.age_minutes));
+          this.value(metrics,"Effective freshness limit",ageLabel(m.freshness_limit_minutes));this.value(metrics,"Zigbee activity",ageLabel(m.activity?.age_minutes));
+          const st=m.statistics;
+          this.value(metrics,"Last interval",fmt(Number.isFinite(m.interval_seconds)?m.interval_seconds/60:null," min"));this.value(metrics,"Fresh evaluations",fmt(st?.fresh_pct,"%"));
+          line.append(metrics);
+          const mappings=m.heads.map(h=>h.name).join(", ");
+          line.append(node("p","Head units: "+(mappings||"Not assigned"),"muted"));
+          this.lazy(line,"Reporting statistics & mappings","sensor:"+d.id+":"+m.kind+":"+m.endpoint+":"+m.source_entity,b=>{
+            const stats=node("div",null,"grid sensor-metrics");
+            for(const [label,k] of [["Average interval","average_minutes"],["Median interval","median_minutes"],["Maximum interval","max_minutes"],["P95","p95_minutes"],["P99","p99_minutes"]])this.value(stats,label,fmt(st?.[k]," min"));
+            this.value(stats,"Completed intervals",st?.interval_count??"—");this.value(stats,"Late intervals",st?.late_intervals??"—");
+            this.value(stats,"Reports observed",st?.observed_reports??"—");this.value(stats,"Invalid reports",st?.invalid_reports??"—");
+            this.value(stats,"Monitor session reports",m.report_count??"—");this.value(stats,"Freshness samples",st?.sample_count??"—");b.append(stats);
+            b.append(node("p","Last report: "+(m.last_report?when(m.last_report):"Unknown")),node("p","Physical entity: "+(m.source_entity||"Unresolved")),node("p","Monitor entity: "+(m.monitor_entity||"Not linked")));
+            if(st?.sample_count)b.append(node("small","Sample coverage: "+when(st.first_sample)+" → "+when(st.last_sample)));
+            for(const h of m.heads){const r=h.delivery;
+              b.append(node("p",h.name+" · "+(r?titleCase(r.status)+" · Push limit "+ageLabel(r.freshness_limit_minutes)+" · Last call "+(r.last_success?when(r.last_success):"Never")+" · "+(r.action||"No action"):"Payload "+h.payload_status+" · Limit "+ageLabel(h.freshness_limit_minutes))));
+              if(r?.error)b.append(node("p",r.error,"error"));
+            }
+          });
+        }
+      }
+    };
+    search.oninput=()=>{this.sensorFilter=search.value;draw();};issue.onchange=()=>{this.sensorOnlyIssues=issue.checked;draw();};draw();
   }
   overview(parent){
     const d=this.data,c=this.draft,committed=d.config;
-    const top=this.section(parent,"Home overview","Monitor Only previews policies without writing HVAC commands.");
+    const top=this.section(parent,"Home overview","Monitor Only previews setpoint policies. Explicitly enabled sensor delivery can continue independently.");
     const metrics=node("div",null,"grid kpis");
     const active=d.status?Object.values(d.status):[];
     const room=active.filter(x=>x.room_f!=null).map(x=>x.room_f);
@@ -312,6 +395,15 @@ class ClimateManagerPanel extends HTMLElement {
         const room=node("div",null,"temp-reading");room.append(node("strong",s.room_f==null?"—":s.room_f.toFixed(1)+"°"),node("span","Room °F","muted"));x.append(room);
         const r=node("div",null,"grid compact");this.value(r,"Setpoint",s.setpoint_f==null?"—":s.setpoint_f.toFixed(1)+"°");this.value(r,"Policy target",s.desired_f==null?"—":s.desired_f+"°");x.append(r);
         x.append(node("small",(h.enabled?"Managed head":"Preview only")+" · "+(s.reason||"Pending evaluation")),node("small",titleCase(s.runtime_status||"waiting")+" · "+(s.sensor_source||"unknown")+" sensor"));
+        if(s.measurements){const m=s.measurements;
+          const diag=node("div",null,"grid compact");
+          this.value(diag,"Temperature report",titleCase(m.temperature.status)+(m.temperature.overdue?" / overdue":"")+" · "+ageLabel(m.temperature.age_minutes));
+          this.value(diag,"Humidity",m.humidity.value==null?"—":m.humidity.value.toFixed(1)+"%");
+          this.value(diag,"Humidity report",titleCase(m.humidity.status)+(m.humidity.overdue?" / overdue":"")+" · "+ageLabel(m.humidity.age_minutes));
+          this.value(diag,"Temperature device activity",ageLabel(m.temperature_activity.age_minutes));
+          if(m.humidity_activity.entity!==m.temperature_activity.entity)this.value(diag,"Humidity device activity",ageLabel(m.humidity_activity.age_minutes));
+          x.append(diag,node("small",titleCase(m.diagnosis)+" · "+(m.temperature.basis==="zigbee_report"?"Zigbee report":"HA state timestamp (not verified radio report)")));
+        }
         if(s.ramping)x.append(node("p","Ramping · next "+(s.next_f==null?"waiting":s.next_f+"°F")+" → "+(s.desired_f??"—")+"°F","warning-box"));
         if(d.runtime.overrides[h.id])x.append(node("p","Override until "+when(d.runtime.overrides[h.id].expires),"warning-box"));
         this.lazy(x,"Controls & override","overview:"+h.id,b=>{const input=node("input");input.type="number";input.setAttribute("aria-label","Override temperature for "+h.name);input.min="45";input.max="95";input.value=s.setpoint_f??70;b.append(input,this.btn("Override °F",()=>this.action("set_manual_override",{entity_id:h.entity_id,temperature_f:Number(input.value)})),this.btn("Resume schedule",()=>this.action("clear_manual_override",{entity_id:h.entity_id})));});
@@ -483,9 +575,28 @@ class ClimateManagerPanel extends HTMLElement {
     this.field(g,"Custom floor override",h.floor,v=>h.floor=v,{help:"Optional free-text floor name; leave blank to discover.",refresh:true});
     const areas=[...new Map(this.data.inventory.filter(e=>e.area_id).map(e=>[e.area_id,e.area])).entries()].map(([value,label])=>({value,label})).sort((a,b)=>a.label.localeCompare(b.label));
     this.field(g,"Room / area override",h.area_id,v=>h.area_id=v,{options:[{value:"",label:"Use climate entity area · "+(this.inv(h.entity_id).area||"Not assigned")},...areas],search:true,refresh:true});
-    this.field(g,"Enable climate management",h.enabled,v=>h.enabled=v,{type:"checkbox",help:"Monitor Only still prevents equipment commands."});
+    this.field(g,"Enable climate management",h.enabled,v=>h.enabled=v,{type:"checkbox",help:"Monitor Only prevents setpoint commands; separately opted-in sensor delivery may continue."});
     this.entityField(g,"Physical room temperature",h,"temperature_entity","sensor","Blank discovers source_entity_id from the mapped temperature alias.",e=>e.device_class==="temperature"||["°C","°F"].includes(e.unit),"temperature");
     this.entityField(g,"Physical room humidity",h,"humidity_entity","sensor","Blank discovers source_entity_id from the mapped humidity alias.",e=>e.device_class==="humidity","humidity");
+    const relay=this.section(d,"ESPHome sensor delivery","Direct numeric push. Install the ESPHome report action and select the correct temperature source first. Master enable is in Settings; Paused stops delivery.");
+    this.field(relay,"Enable sensor delivery for this head",h.sensor_push_enabled||false,v=>h.sensor_push_enabled=v,{type:"checkbox",help:"Independent of climate setpoint management. Only genuine fresh Zigbee measurements are sent."});
+    for(const kind of ["temperature","humidity"]){
+      const k=kind+"_push_action",actions=this.data.push_actions?.[kind]||[],selected=h[k]||"";
+      const options=[{value:"",label:"Not configured"},...actions.map(value=>({value,label:value}))];
+      if(selected&&!actions.includes(selected))options.push({value:selected,label:selected+" (unavailable)"});
+      this.field(relay,titleCase(kind)+" report action",selected,v=>h[k]=v,{options,search:true,help:"Choose the action belonging to this head. Blank means no delivery for this measurement."});
+      const r=this.data.sensor_delivery?.[h.id]?.[kind];
+      if(r)relay.append(node("p",titleCase(kind)+": "+titleCase(r.status)+" · Limit "+ageLabel(r.freshness_limit_minutes)+" · Last successful call "+(r.last_success?when(r.last_success):"Never")+(r.last_value==null?"":" · "+r.last_value+" "+r.unit)+(r.error?" · "+r.error:""),"muted"));
+    }
+    const md=this.data.status?.[h.id]?.measurements;
+    if(md){const section=this.section(d,"Resolved sensor mappings","Saved mapping. Changes to selections take effect after saving; refresh to see the monitor link.");
+      for(const kind of ["temperature","humidity"]){const m=md[kind], act=md[kind+"_activity"], payload=this.data.payload_entities?.[h.id]?.[kind];
+        section.append(node("h4",titleCase(kind)),node("p","Physical: "+(m.source_entity||"Not mapped")),node("p","Monitor: "+(m.monitor_entity||"Not linked")+" · "+titleCase(m.basis)),
+          node("small","Status: "+titleCase(m.status)+(m.overdue?" / overdue":"")+" · Report age: "+ageLabel(m.age_minutes)+" · Device activity: "+ageLabel(act.age_minutes)),
+          node("small","Last interval: "+(Number.isFinite(m.interval_seconds)?(m.interval_seconds/60).toFixed(1)+" min":"—")+" · Session reports: "+(m.report_count??"—")),
+          node("p","Legacy diagnostic payload (not used by numeric push): "+(payload||"Not registered")));
+      }
+    }
     for(const [label,k,help] of [["Internal sensor active","internal_entity","Required to trust internal fallback."],["Standby","standby_entity","Pause control in reported standby."],["Defrost","defrost_entity","Pause setpoint writes during defrost."],["Preheat","preheat_entity","Pause setpoint writes during preheat."]])this.entityField(g,label,h,k,"binary_sensor",help);
     const area=this.area(h),areaName=this.data.inventory.find(e=>e.area_id===area)?.area;
     const room=this.section(d,"Room sensors & coverings",area?"Showing eligible sensors in "+(areaName||area)+". Existing assignments from other areas remain visible for review.":"No Home Assistant room assigned. Select a room before adding room-specific sensors.");
@@ -497,7 +608,7 @@ class ClimateManagerPanel extends HTMLElement {
     this.overrides(d,h);d.append(this.btn("Remove head",()=>{if(window.confirm("Remove this management assignment? The original climate entity is unchanged.")){c.heads=c.heads.filter(x=>x.id!==h.id);this.selectedHeads.delete(h.id);this.mark();this.render();}},"danger"));
   }
   overrides(parent,obj){
-    this.lazy(parent,"Inherited settings / overrides","override:"+obj.id,d=>{const keys=["ramp_enabled","ramp_threshold_f","ramp_step_f","ramp_interval_minutes","ramp_max_minutes","ramp_allow_internal","stale_minutes","occupancy_grace_minutes","manual_duration_minutes","manual_next_schedule","manual_detection","manual_reset_expiry"];
+    this.lazy(parent,"Inherited settings / overrides","override:"+obj.id,d=>{const keys=["ramp_enabled","ramp_threshold_f","ramp_step_f","ramp_interval_minutes","ramp_max_minutes","ramp_allow_internal","stale_minutes","humidity_stale_minutes","activity_stale_minutes","report_gap_warning_minutes","occupancy_grace_minutes","manual_duration_minutes","manual_next_schedule","manual_detection","manual_reset_expiry","sensor_push_interval_seconds","sensor_push_freshness_minutes","sensor_push_on_report"];
     for(const k of keys){
       const profile=this.draft.profiles.find(p=>p.id===obj.profile);const inherited=profile?.overrides?.[k]??this.draft.settings[k];const set=Object.hasOwn(obj.overrides||{},k);const row=node("div",null,"row");
       this.field(row,SETTINGS[k][0]+" · "+(set?"Override":"Inherited"),set?obj.overrides[k]:inherited,v=>{obj.overrides??={};obj.overrides[k]=v;},{type:typeof inherited==="boolean"?"checkbox":"number",step:"any",help:SETTINGS[k][1],refresh:true});
@@ -596,7 +707,7 @@ class ClimateManagerPanel extends HTMLElement {
       for(const n of plan.notes)preview.append(node("p",n));const metrics=node("div",null,"grid compact");for(const k of ["heads","pumps","profiles","specials"])this.value(metrics,titleCase(k),this.draft[k].length+" → "+plan.config[k].length);preview.append(metrics);
       preview.append(this.btn("Apply to draft",()=>{plan.config.revision=this.data.config.revision;plan.config.operating_mode="monitor";this.draft=plan.config;this.mark();this.notice="Imported into draft in Monitor Only. Review and Save changes.";this.render();},"primary"),this.btn("Cancel",()=>{incoming=null;inp.value="";show();}));
     };
-    inp.onchange=async()=>{try{if(!inp.files.length)return;const f=inp.files[0];if(f.size>2000000)throw Error("Configuration file is too large");const draft=JSON.parse(await f.text());if(draft.schema!==1||!["heads","pumps","profiles","specials","periods"].every(k=>Array.isArray(draft[k]))||!draft.settings)throw Error("Unsupported configuration format");incoming=draft;filename=f.name;show();}catch(e){preview.replaceChildren(node("div",e.message,"error"));}};
+    inp.onchange=async()=>{try{if(!inp.files.length)return;const f=inp.files[0];if(f.size>2000000)throw Error("Configuration file is too large");const draft=JSON.parse(await f.text());if(draft.schema!==1||!["heads","pumps","profiles","specials","periods"].every(k=>Array.isArray(draft[k]))||!draft.settings)throw Error("Unsupported configuration format");draft.settings.humidity_stale_minutes??=120;draft.settings.activity_stale_minutes??=90;draft.settings.report_gap_warning_minutes??=61;draft.settings.sensor_push_master=false;draft.settings.sensor_push_interval_seconds??=60;draft.settings.sensor_push_freshness_minutes??=75;draft.settings.sensor_push_on_report??=true;incoming=draft;filename=f.name;show();}catch(e){preview.replaceChildren(node("div",e.message,"error"));}};
     for(const h of [...this.data.history].reverse()){const row=node("div",null,"row");row.append(node("span","Revision "+h.revision+" · "+when(h.saved_at)),this.btn("Restore in Monitor Only",()=>{if(this.dirty){this.error="Save or discard the draft first.";this.render();return;}if(window.confirm("Restore this configuration revision in Monitor Only?"))this.run(async()=>{this.data=await this.ws("restore",{revision:h.revision,current_revision:this.data.config.revision});this.draft=clone(this.data.config);this.dirty=false;this.notice="Revision restored."});}));b.append(row);}
     const hist=this.section(parent,"Decision history","Recent recorded decisions; flushed at each five-minute telemetry interval.");
     hist.append(this.btn("Load last 7 days",()=>this.run(async()=>{this.history=(await this.ws("history",{days:7})).decisions;})));
@@ -606,7 +717,7 @@ class ClimateManagerPanel extends HTMLElement {
     const s=this.section(parent,"Commissioning checklist","Commissioning release. Stay in Monitor Only until the policy decisions and actual equipment metadata have been reviewed.");
     for(const x of ["Configure each outdoor heat pump and SPAN sensors.","Add head entities, assign profiles/floors/pumps and verify physical temperature sensors.","Import your private policy JSON or edit the starter schedules.","Observe Monitor Only across a complete daily cycle.","Enable one head only; disable competing setpoint automations before Managed.","Verify setpoint rounding, manual override behavior, startup and missing-data behavior."])s.append(node("p","• "+x));
     const g=this.section(parent,"Glossary","All temperatures in policy configuration are °F, independent of Home Assistant display units.");
-    for(const [a,b] of [["Home State","Active, Standby or Hibernate; chooses the normal policy."],["Profile","Reusable heating/cooling schedule and comfort settings."],["Special Schedule","Temporary eligible policy with start, expiry and priority."],["Desired temperature","Policy-resolved final target before equipment-specific rounding."],["Setpoint","Temperature currently requested of the head unit."],["Recovery","Incremental setpoint transition that increases demand."],["Monitor Only","No equipment commands; preview policies for all configured heads and collect history."],["Managed","Writes setpoints on configured, enabled heat/cool heads; never changes modes/power."],["Paused","No automatic equipment writes; telemetry continues if enabled."]])g.append(node("h4",a),node("p",b));
+    for(const [a,b] of [["Home State","Active, Standby or Hibernate; chooses the normal policy."],["Profile","Reusable heating/cooling schedule and comfort settings."],["Special Schedule","Temporary eligible policy with start, expiry and priority."],["Desired temperature","Policy-resolved final target before equipment-specific rounding."],["Setpoint","Temperature currently requested of the head unit."],["Recovery","Incremental setpoint transition that increases demand."],["Monitor Only","No setpoint commands; preview policies and collect history. Explicit sensor delivery is independently enabled."],["Managed","Writes setpoints on configured, enabled heat/cool heads; never changes modes/power."],["Paused","No automatic setpoint or sensor delivery commands; telemetry continues if enabled."]])g.append(node("h4",a),node("p",b));
     const r=this.section(parent,"Release boundaries","Direct outdoor mode prioritization, Decluttering Card Plus floor cards, alert delivery, adaptive recovery, demand management, thermal modeling, calendar integration and advanced analytics are later milestones. The current UI and API require administrator access.");r.append(node("p","No custom ESPHome modifications required. Climate Sensor Mapping stays separate."));
   }
 }

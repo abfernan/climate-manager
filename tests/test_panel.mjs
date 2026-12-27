@@ -106,3 +106,19 @@ p.analysisPeriod="yesterday";p.analysisData=null;p.analysisError=true;
 p.updateActivityAnalysis();
 assert(walk(p.analysisBox).some(n=>n.textContent==="Energy history unavailable. Retry Refresh analysis."));
 console.log("Activity diagnostics regression passed: measured breakdown, partial coverage, idle share and historical error state.");
+
+// Dedicated sensor diagnostics: unassigned channels, real report status and payload aliases.
+p.sensorData={since:1,now:200,warning_minutes:61,telemetry_enabled:true,monitor_options:{freshness_minutes:75,refresh_seconds:30},devices:[
+ {id:"a",name:"Network Room",model:"SNZB-02D",firmware:"1",battery:92,rssi:-79,lqi:84,measurements:[
+  {kind:"temperature",endpoint:1,source_entity:"sensor.network_temperature",monitor_entity:"sensor.network_monitor",basis:"zigbee_report",status:"stale",overdue:true,value:null,age_minutes:77,freshness_limit_minutes:75,activity:{age_minutes:3},statistics:{interval_count:3,max_minutes:88,fresh_pct:94,sample_count:5},heads:[{name:"Network AC",payload_entity:"sensor.network_payload",payload_status:"invalid",freshness_limit_minutes:75}]}
+ ]},
+ {id:"b",name:"Unassigned",model:"SNZB-02D",measurements:[{kind:"humidity",status:"fresh",basis:"zigbee_report",value:44,age_minutes:12,freshness_limit_minutes:75,heads:[],activity:{age_minutes:1}}]}
+]};
+const sensorView=new Element();p.sensors(sensorView);
+assert.ok(walk(sensorView).find(e=>e.textContent==="Network Room"));
+assert.ok(walk(sensorView).find(e=>e.textContent==="Unassigned"));
+assert.ok(walk(sensorView).find(e=>e.textContent==="Head units: Not assigned"));
+assert.ok(walk(sensorView).find(e=>e.textContent==="75.0 min"));
+const toggleIssues=walk(sensorView).find(e=>e.type==="checkbox");toggleIssues.checked=true;toggleIssues.onchange();
+assert.equal(walk(sensorView).some(e=>e.textContent==="Unassigned"),false);
+console.log("Sensors tab regression passed: unassigned devices, effective limits, actual report status and attention filter.");

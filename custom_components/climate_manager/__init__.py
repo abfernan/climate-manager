@@ -8,6 +8,8 @@ import time
 import logging
 import voluptuous as vol
 from homeassistant.core import SupportsResponse
+from homeassistant.helpers import entity_registry as er
+from .sensor import payload_unique_id
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.components import frontend, panel_custom, websocket_api
 from homeassistant.components.http import StaticPathConfig
@@ -59,6 +61,11 @@ def current_view(c,include_inventory=True):
     view={"version":VERSION,"config":c.config,"runtime":c.runtime,"status":c.status,"pumps":pumps,
             "home_state":c.home_state(),"discovery":c.discovery,"save_duration_ms":c.save_duration_ms,
             "storage":c.storage_status,"history": [{"revision":x["config"]["revision"],"saved_at":x["saved_at"]} for x in c.versions]}
+    reg=er.async_get(c.hass)
+    view["payload_entities"]={h["id"]:{kind:reg.async_get_entity_id("sensor",DOMAIN,payload_unique_id(h["entity_id"],kind))
+                           for kind in ("temperature","humidity")} for h in c.config["heads"]}
+    view["sensor_delivery"]={h["id"]:{kind:c.relay.overview(h,kind) for kind in ("temperature","humidity")} for h in c.config["heads"]}
+    view["push_actions"]={kind:sorted("esphome."+name for name in c.hass.services.async_services().get("esphome",{}) if name.endswith("_report_"+kind)) for kind in ("temperature","humidity")}
     if include_inventory:view["inventory"]=c.inventory()
     return view
 
@@ -82,7 +89,7 @@ def query(c,name,data):
         h=c.find_head(data.get("entity_id") or data.get("head"))
         if not h:raise ValueError("Unknown head")
         p=by_id(cfg["profiles"],h["profile"])
-        return {**h,"effective_floor":c.head_floor(h),"profile_id":h["profile"],"profile":p["name"],"status":c.status.get(h["id"],{})}
+        return {**h,"effective_floor":c.head_floor(h),"profile_id":h["profile"],"profile":p["name"],"status":c.status.get(h["id"],{}),"sensor_delivery":{kind:c.relay.overview(h,kind) for kind in ("temperature","humidity")}}
     if name=="get_heat_pumps":return {"pumps":current_view(c)["pumps"]}
     if name=="get_heat_pump":
         p=next((x for x in current_view(c)["pumps"] if data.get("pump") in (x["id"],x["name"])),None)
@@ -94,10 +101,11 @@ def query(c,name,data):
     if name=="get_policy":
         h=c.find_head(data.get("entity_id") or data.get("head"))
         if not h:raise ValueError("Unknown head")
-        return {"status":c.status.get(h["id"],{})}
+        return {"status":c.status.get(h["id"],{}),"sensor_delivery":{kind:c.relay.overview(h,kind) for kind in ("temperature","humidity")}}
     if name=="get_special_schedules":return {"specials":cfg["specials"],"runtime":c.runtime["specials"]}
     if name=="get_health":
-        return {"heads":{k:v for k,v in c.status.items() if v.get("sensor_source")=="unavailable" or v.get("mode") in ("unavailable","unknown") or "failed" in v.get("runtime_status","") or "confirmed" in v.get("runtime_status","")},
+        return {"sensor_diagnostics":{k:v.get("measurements",{}) for k,v in c.status.items()},
+                "heads":{k:v for k,v in c.status.items() if v.get("sensor_source")=="unavailable" or v.get("mode") in ("unavailable","unknown") or "failed" in v.get("runtime_status","") or "confirmed" in v.get("runtime_status","")},
                 "storage":c.storage_status,"conflicts":[p for p in current_view(c)["pumps"] if p["conflict"]]}
     if name=="simulate_policy":
         draft=data.get("config") or cfg;validate_config(draft)
@@ -186,6 +194,13 @@ async def ws_rediscover(hass,connection,msg):
         c=controller(hass);c.refresh_discovery(force=True);connection.send_result(msg["id"],current_view(c))
     except Exception as exc:result_error(connection,msg,exc)
 
+@websocket_api.websocket_command({vol.Required("type"):DOMAIN+"/sensor_overview"})
+@websocket_api.async_response
+async def ws_sensor_overview(hass,connection,msg):
+    if not check_ws(connection,msg):return
+    try:connection.send_result(msg["id"],controller(hass).sensor_overview())
+    except Exception as exc:result_error(connection,msg,exc)
+
 @websocket_api.websocket_command({vol.Required("type"):DOMAIN+"/energy_overview",vol.Optional("period",default="today"):vol.In(("today","yesterday","week"))})
 @websocket_api.async_response
 async def ws_energy_overview(hass,connection,msg):
@@ -229,13 +244,13 @@ async def ws_restore(hass,connection,msg):
     try:
         c=controller(hass);old=next((v["config"] for v in reversed(c.versions) if v["config"]["revision"]==msg["revision"]),None)
         if old is None:raise ValueError("Version not found")
-        old=deepcopy(old);old["operating_mode"]="monitor"
+        old=deepcopy(old);old["operating_mode"]="monitor";old["settings"]["sensor_push_master"]=False
         await c.change_config(old,msg["current_revision"]);connection.send_result(msg["id"],current_view(c))
     except Exception as exc:result_error(connection,msg,exc)
 
 async def async_setup(hass,config):
     hass.data.setdefault(DOMAIN,{})
-    for fn in (ws_get,ws_save,ws_query,ws_control,ws_rediscover,ws_energy_overview,ws_history,ws_export,ws_restore):
+    for fn in (ws_get,ws_save,ws_query,ws_control,ws_rediscover,ws_sensor_overview,ws_energy_overview,ws_history,ws_export,ws_restore):
         websocket_api.async_register_command(hass,fn)
 
     schemas={
@@ -272,8 +287,11 @@ async def async_setup(hass,config):
 async def async_setup_entry(hass,entry):
     c=Controller(hass)
     hass.data[DOMAIN]["controller"]=c
+    forwarded=False
     try:
         await c.start()
+        await hass.config_entries.async_forward_entry_setups(entry, ["sensor"])
+        forwarded=True
         if not hass.data[DOMAIN].get("static_registered"):
             await hass.http.async_register_static_paths([StaticPathConfig(ASSET_PATH,str(Path(__file__).parent/"frontend"),False)])
             hass.data[DOMAIN]["static_registered"]=True
@@ -282,12 +300,16 @@ async def async_setup_entry(hass,entry):
             sidebar_title=c.config["sidebar_title"],sidebar_icon=c.config["sidebar_icon"],
             module_url=f"{ASSET_PATH}/panel.js?v={VERSION}",require_admin=True, config={})
     except Exception:
+        if forwarded:await hass.config_entries.async_unload_platforms(entry, ["sensor"])
         await c.stop();hass.data[DOMAIN].pop("controller",None)
         _LOGGER.exception("Climate Manager failed to start");return False
     return True
 
 async def async_unload_entry(hass,entry):
+    if not await hass.config_entries.async_unload_platforms(entry, ["sensor"]):return False
     c=hass.data[DOMAIN].pop("controller",None)
-    if c:await c.stop()
+    if c:
+        c.payload_sync=None
+        await c.stop()
     frontend.async_remove_panel(hass,PANEL)
     return True

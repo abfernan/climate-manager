@@ -15,6 +15,9 @@ from .const import DOMAIN, SCHEMA, VERSION
 from .policy import (default_config, validate_config, resolve, ramp_plan, equipment_target, effective_settings,
                      number, to_f, from_f, by_id, next_boundary, assert_temp)
 from .telemetry import Telemetry
+from .freshness import monitor_index, measure, activity, diagnosis, MONITOR
+from .sensor_history import SensorHistory
+from .relay import SensorRelay
 from .equipment import members, effective_area, effective_floor, room_candidates, outdoor_candidates, select_outdoor
 
 _LOGGER=logging.getLogger(__name__)
@@ -49,6 +52,11 @@ class Controller:
         self.save_duration_ms=None
         self.unsub=[]
         self.closed=False
+        self.monitor_index={}
+        self.monitor_entities=set()
+        self.payload_sync=None
+        self.sensor_history=SensorHistory(time.time())
+        self.relay=SensorRelay(self)
 
     async def start(self):
         data=await self.store.async_load()
@@ -59,14 +67,19 @@ class Controller:
         else:
             await self.save()
         self.refresh_discovery()
+        self.refresh_monitors()
         self.unsub.append(async_track_time_interval(self.hass,self._timer,timedelta(seconds=15)))
+        self.unsub.append(async_track_time_interval(self.hass,self._relay_timer,timedelta(seconds=5)))
         self.unsub.append(self.hass.bus.async_listen(EVENT_STATE_CHANGED,self.on_state_change))
+        self.unsub.append(self.hass.bus.async_listen("zigbee_sensor_monitor_report",self.on_sensor_report))
         self.hass.async_create_task(self.tick())
+        self.relay.kick()
 
     async def stop(self):
         self.closed=True
         for unsub in self.unsub:unsub()
         self.unsub.clear()
+        await self.relay.stop()
         async with self.lock:
             await self.save()
 
@@ -95,6 +108,9 @@ class Controller:
             self.started=time.time()
             self.pending.clear();self.observed.clear();self.blocked.clear()
             self.refresh_discovery()
+            self.refresh_monitors()
+            if self.payload_sync:self.payload_sync()
+            self.relay.kick()
             self.save_duration_ms=round((time.monotonic()-requested)*1000)
             return self.config
 
@@ -121,17 +137,123 @@ class Controller:
         e=s.attributes.get("source_entity_id") if s else None
         return e if isinstance(e,str) and e.startswith("sensor.") else None
 
-    def sensor_temp(self,entity,stale):
-        s=self.state(entity)
-        if not s:return None,None
-        stamp=getattr(s,"last_reported",None) or s.last_updated
-        age=max(0,time.time()-stamp.timestamp())/60
-        f=to_f(s.state,s.attributes.get("unit_of_measurement"))
-        return (f if f is not None and 20<=f<=120 and age<=stale else None),age
+    def refresh_monitors(self):
+        self.monitor_index=monitor_index(er.async_get(self.hass).entities.values(),self.state)
+        self.monitor_entities={m["monitor"] for matches in self.monitor_index.values() for m in matches}
+        entries=self.hass.config_entries.async_entries(MONITOR)
+        if entries:
+            values={**entries[0].data,**entries[0].options}
+            for r in self.sensor_channels():r["monitor_limit_minutes"]=values.get("stale_minutes",90)
 
-    def read_room(self,h,settings):
-        e=self.actual_sensor(h,"temperature_entity")
-        f,age=self.sensor_temp(e,settings["stale_minutes"])
+    @callback
+    def on_sensor_report(self,event):
+        if self.config["settings"]["telemetry_enabled"]:
+            self.sensor_history.report(event.data,time.time())
+        self.relay.kick()
+
+    @callback
+    def _relay_timer(self,_now):
+        self.relay.kick()
+
+    def sensor_channels(self):
+        # One row per real measurement endpoint, even if no climate head uses it.
+        return {r["monitor"]:r for rows in self.monitor_index.values() for r in rows}.values()
+
+    def sample_sensor_health(self,now):
+        if not self.config["settings"]["telemetry_enabled"]:return
+        settings=self.config["settings"]
+        for r in self.sensor_channels():
+            limit=settings["stale_minutes" if r["kind"]=="temperature" else "humidity_stale_minutes"]
+            m=measure(r["monitor"],r["kind"],self.state,self.monitor_index,now,limit)
+            self.sensor_history.sample(r["channel_key"],now,m["status"]=="fresh")
+
+    def sensor_overview(self):
+        from .sensor import payload_unique_id
+        now=time.time();self.refresh_monitors()
+        settings=self.config["settings"];reg=er.async_get(self.hass);devices=dr.async_get(self.hass)
+        out={};used=set()
+        def metadata(source,monitor):
+            e=reg.async_get(source) if source else None
+            me=reg.async_get(monitor) if monitor else None
+            dev=devices.async_get(e.device_id) if e and e.device_id else None
+            if dev is None and me and me.device_id:
+                md=devices.async_get(me.device_id)
+                if md and md.via_device_id:dev=devices.async_get(md.via_device_id)
+                dev=dev or md
+            s=self.state(source)
+            name=(dev.name_by_user or dev.name) if dev else (s.name if s else source or monitor)
+            meta={"device_id":dev.id if dev else None,"name":name,"model":dev.model if dev else None,
+                  "firmware":dev.sw_version if dev else None,"battery":None,"rssi":None,"lqi":None}
+            if dev:
+                for ent in er.async_entries_for_device(reg,dev.id):
+                    ss=self.state(ent.entity_id)
+                    if not ss:continue
+                    key=ent.entity_id.lower()
+                    if ss.attributes.get("device_class")=="battery":meta["battery"]=number(ss.state)
+                    if ent.platform=="zha":
+                        if key.endswith("_rssi"):meta["rssi"]=number(ss.state)
+                        if key.endswith("_lqi"):meta["lqi"]=number(ss.state)
+                    for field in ("rssi","lqi"):
+                        if meta[field] is None and ent.platform=="zha":meta[field]=number(ss.attributes.get(field))
+            return meta
+        def add(source,kind,m,r=None):
+            meta=metadata(source,m.get("monitor_entity"))
+            key=(r["channel_key"][0] if r else meta["device_id"] or source)
+            if key not in out:out[key]={**meta,"id":key,"measurements":[]}
+            a=activity(m["activity_entity"],self.state,now,settings["activity_stale_minutes"])
+            stats=self.sensor_history.summary(r["channel_key"],now,settings["report_gap_warning_minutes"]) if r else None
+            m["overdue"]=m["basis"]=="zigbee_report" and m["age_minutes"] is not None and m["age_minutes"]>settings["report_gap_warning_minutes"]
+            row={**m,"kind":kind,"activity":a,"statistics":stats,"heads":[],"endpoint":r["channel_key"][1] if r else None}
+            for h in self.config["heads"]:
+                pref=effective_settings(self.config,h);actual=self.measurement(h,kind,pref,now)
+                match=actual["monitor_entity"]==m["monitor_entity"] if m["monitor_entity"] else actual["source_entity"]==source
+                if match and (m["monitor_entity"] or source):
+                    eid=reg.async_get_entity_id("sensor",DOMAIN,payload_unique_id(h["entity_id"],kind))
+                    state=self.state(eid)
+                    row["heads"].append({"name":h["name"],"entity_id":h["entity_id"],"payload_entity":eid,
+                                         "payload_status":"valid" if state and state.state not in ("invalid","unknown","unavailable") else "invalid" if state else "unavailable",
+                                         "freshness_limit_minutes":actual["freshness_limit_minutes"],"measurement_status":actual["status"],
+                                         "delivery":self.relay.overview(h,kind,now)})
+            out[key]["measurements"].append(row)
+            used.add((source,kind))
+        for r in self.sensor_channels():
+            kind=r["kind"];limit=settings["stale_minutes" if kind=="temperature" else "humidity_stale_minutes"]
+            add(r["source"],kind,measure(r["monitor"],kind,self.state,self.monitor_index,now,limit),r)
+        for h in self.config["heads"]:
+            for kind in ("temperature","humidity"):
+                source=self.actual_sensor(h,kind+"_entity")
+                if not source or (source,kind) in used:continue
+                m=self.measurement(h,kind,settings,now)
+                if m["monitor_entity"]:continue
+                add(source,kind,m)
+        monitor_options={}
+        entries=self.hass.config_entries.async_entries(MONITOR)
+        if entries:
+            values={**entries[0].data,**entries[0].options}
+            monitor_options={"freshness_minutes":values.get("stale_minutes",90),"refresh_seconds":values.get("sample_seconds",30)}
+        return {"devices":sorted(out.values(),key=lambda r:str(r["name"]).lower()),"monitor_options":monitor_options,
+                "since":self.sensor_history.started,"now":now,"warning_minutes":settings["report_gap_warning_minutes"],
+                "telemetry_enabled":settings["telemetry_enabled"]}
+
+    def measurement(self,h,kind,settings,now=None):
+        m=measure(self.actual_sensor(h,kind+"_entity"),kind,self.state,self.monitor_index,
+                       time.time() if now is None else now,
+                       settings["stale_minutes" if kind=="temperature" else "humidity_stale_minutes"])
+        m["overdue"]=m["basis"]=="zigbee_report" and m["age_minutes"] is not None and m["age_minutes"]>settings["report_gap_warning_minutes"]
+        return m
+
+    def sensor_diagnostics(self,h,settings,now=None):
+        now=time.time() if now is None else now
+        t=self.measurement(h,"temperature",settings,now)
+        u=self.measurement(h,"humidity",settings,now)
+        ta=activity(t["activity_entity"],self.state,now,settings["activity_stale_minutes"])
+        ha=activity(u["activity_entity"],self.state,now,settings["activity_stale_minutes"])
+        return {"temperature":t,"humidity":u,"temperature_activity":ta,"humidity_activity":ha,
+                "diagnosis":diagnosis(t,u,ta,ha)}
+
+    def read_room(self,h,settings,measurement=None):
+        m=measurement if measurement is not None else self.measurement(h,"temperature",settings)
+        f,age=m["value"],m["age_minutes"]
         if f is not None:return f,"physical",age
         internal=h.get("internal_entity")
         if settings["ramp_allow_internal"] and self.val(internal)=="on":
@@ -219,6 +341,8 @@ class Controller:
     @callback
     def on_state_change(self,event):
         ident=event.data.get("entity_id")
+        if self.payload_sync and ident in self.monitor_entities:
+            self.payload_sync()
         if ident not in self.tracked:return
         old=event.data.get("old_state");new=event.data.get("new_state")
         if old is None or new is None:return
@@ -296,6 +420,9 @@ class Controller:
     async def _tick(self):
         now=time.time();self.last_eval=now;cfg=self.config;settings=cfg["settings"];dt=dt_util.now()
         if now-self.last_discovery>=settings["discovery_hours"]*3600:self.refresh_discovery(force=True)
+        self.refresh_monitors()
+        self.sample_sensor_health(now)
+        if self.payload_sync:self.payload_sync()
         home=self.home_state();self.expire(now,home)
         hc=self.runtime.get("homecoming")
         may_write=cfg["operating_mode"]=="managed" and now-self.started>=settings["startup_grace_seconds"]
@@ -312,7 +439,8 @@ class Controller:
             mode=s.state if s else "unavailable"
             attrs=s.attributes if s else {}
             unit=self.system_unit();current=to_f(attrs.get("temperature"),unit)
-            room,source,age=self.read_room(h,pref)
+            diagnostic=self.sensor_diagnostics(h,pref,now)
+            room,source,age=self.read_room(h,pref,diagnostic["temperature"])
             occ=self.occupancy(h,pref,now)
             old=self.observed.get(ident)
             pending=self.pending.get(ident)
@@ -336,6 +464,8 @@ class Controller:
             decision=resolve(cfg,{**h,"enabled":True} if preview_only else h,mode,home,dt,occ,self.runtime["specials"],self.runtime["overrides"].get(ident))
             result={**decision,"entity_id":h["entity_id"],"name":h["name"],"mode":mode,
                     "room_f":room,"sensor_source":source,"sensor_age_minutes":age,"setpoint_f":current,
+                    "measurements":diagnostic,"humidity":diagnostic["humidity"]["value"],
+                    "sensor_delivery":{kind:self.relay.overview(h,kind,now) for kind in ("temperature","humidity")},
                     "occupied":occ,"hvac_action":attrs.get("hvac_action"),"ramping":False,"preview_only":preview_only,
                     "runtime_status":"monitor_only" if cfg["operating_mode"]=="monitor" else cfg["operating_mode"]}
             target=decision["desired_f"]
@@ -429,7 +559,7 @@ class Controller:
             v={**st,"floor":self.head_floor(h),"pump":h.get("pump"),"sampled_at":now,
                 "entity_id":h["entity_id"],"mode":state.state if state else "unavailable",
                 "hvac_action":state.attributes.get("hvac_action") if state else None,
-                "humidity":number(self.val(self.actual_sensor(h,"humidity_entity")))}
+                "humidity":st.get("humidity")}
             if settings["occupancy_telemetry"]:
                 v["occupancy_entities"]={e:self.entity_snapshot(e) for e in set(h.get("occupancy_entities",[])+discover.get("occupancy_entities",[]))}
             else:v.pop("occupied",None)
