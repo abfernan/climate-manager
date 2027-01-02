@@ -121,9 +121,9 @@ pushing. Do not assume mUART has a humidity watchdog without testing.
 
 ## Climate Manager
 
-1. Upgrade to v0.3.2; existing numeric and diagnostic aliases are untouched.
+1. Upgrade to v0.4.0; existing numeric and diagnostic aliases are untouched unless you explicitly stage migration. See [legacy mapping migration](legacy-mapping-migration.md).
 2. In Equipment, assign the original physical sensors explicitly for the test head.
-3. Select the verified per-head temperature action (optional humidity action).
+3. Select Auto-discover or the verified per-head temperature action (optional humidity action).
 4. Enable sensor delivery for that head. Enable the master in Settings >
    ESPHome sensor delivery. Save. Monitor Only allows this explicit sensor
    delivery but still prevents setpoint writes. Paused stops both.

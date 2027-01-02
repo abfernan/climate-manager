@@ -26,12 +26,12 @@ for i in range(1,15):
     status[h["id"]]=dict(room_f=67+i/10,setpoint_f=69,desired_f=72,next_f=70,ramping=i==1,hvac_action="heating" if i%3==0 else "idle",mode="heat",sensor_source="physical",runtime_status="monitor",reason="Schedule")
 for i in range(1500):entity(f"sensor.example_{i}",f"Sensor {i}",device_class="temperature",unit="°F")
 policy.validate_config(c)
-fixture=dict(version="0.2.2",config=c,runtime={"overrides":{},"specials":{},"ramps":{}},status=status,pumps=[],inventory=inventory,home_state="active",discovery={},storage={},history=[])
+fixture=dict(version="0.5.1",config=c,runtime={"overrides":{},"specials":{},"ramps":{}},status=status,pumps=[],inventory=inventory,home_state="active",discovery={},storage={},history=[])
 with sync_playwright() as pw:
     browser=pw.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH"),args=["--no-sandbox"])
     page=browser.new_page(viewport={"width":1440,"height":1050})
     errors=[];page.on("pageerror",lambda err:errors.append(str(err)))
-    page.set_content("<style>body{margin:0}</style><climate-manager-panel></climate-manager-panel>")
+    page.set_content("<style>body{margin:0}</style><climate-manager-panel-v051></climate-manager-panel-v051>")
     page.add_script_tag(path=str(root/"frontend"/"panel.js"))
     page.evaluate("""fixture=>{
       window.server=fixture; window.saved=[]; window.delay=false;
@@ -39,7 +39,7 @@ with sync_playwright() as pw:
       const view=msg=>{const r=copy(window.server);
         r.pumps=r.config.pumps.map(p=>{const heads=r.config.heads.filter(h=>h.pump===p.id).map(h=>h.id),values=heads.map(h=>r.status[h]?.room_f).filter(Number.isFinite).sort((a,b)=>a-b),n=values.length;return {...p,heads,conflict:false,observed_mode:"heat",outdoor_f:42,power_w:1000,outdoor_source:"sensor.outdoor",outdoor_source_kind:"built_in",outdoor_age_minutes:1,indoor_avg_f:n?values.reduce((a,b)=>a+b,0)/n:null,indoor_median_f:n?(values[Math.floor((n-1)/2)]+values[Math.floor(n/2)])/2:null,indoor_valid_count:n,indoor_head_count:heads.length};}); 
         if(msg.inventory===false)delete r.inventory;return r;};
-      window.panel=document.querySelector("climate-manager-panel");
+      window.panel=document.querySelector("climate-manager-panel-v051");
       panel.hass={callWS:async msg=>{
         if(msg.type.endsWith("/get")||msg.type.endsWith("/rediscover")){const r=view(msg);if(window.delay){window.delay=false;return new Promise(resolve=>window.releasePoll=()=>resolve(r));}return r;}
         if(msg.type.endsWith("/save")){if(msg.revision!==server.config.revision)throw Error("Revision mismatch");window.saved.push(copy(msg.config));server.config=copy(msg.config);server.config.revision++;return view(msg);}
@@ -47,7 +47,7 @@ with sync_playwright() as pw:
         throw Error("Unexpected "+msg.type);
       }};
     }""",fixture)
-    panel=page.locator("climate-manager-panel")
+    panel=page.locator("climate-manager-panel-v051")
     panel.get_by_role("button",name="Equipment",exact=True).wait_for()
     assert panel.get_by_text("0 / 14",exact=True).is_visible()
     # Resolve a delayed Overview poll after the Equipment form is displayed.

@@ -13,11 +13,14 @@ from homeassistant.const import EVENT_STATE_CHANGED
 from homeassistant.util import dt as dt_util
 from .const import DOMAIN, SCHEMA, VERSION
 from .policy import (default_config, validate_config, resolve, ramp_plan, equipment_target, effective_settings,
-                     number, to_f, from_f, by_id, next_boundary, assert_temp)
+                     number, to_f, from_f, by_id, next_boundary, assert_temp, command_confirmed)
+from .commands import attempted, failed, observe, eligible_at, safe_to_detect_override, BUSY
 from .telemetry import Telemetry
 from .freshness import monitor_index, measure, activity, diagnosis, MONITOR
 from .sensor_history import SensorHistory
 from .relay import SensorRelay
+from .esphome_links import resolve_node, action_for, select_candidates, action_resolution
+from .legacy_mapping import alias_id, existing_source, migration_preview
 from .equipment import members, effective_area, effective_floor, room_candidates, outdoor_candidates, select_outdoor
 
 _LOGGER=logging.getLogger(__name__)
@@ -27,13 +30,12 @@ class Controller:
         self.hass=hass
         self.store=Store(hass,SCHEMA,DOMAIN+".state")
         self.config=default_config()
-        self.runtime={"specials":{},"overrides":{},"ramps":{},"homecoming":None}
+        self.runtime={"specials":{},"overrides":{},"ramps":{},"homecoming":None,"commands":{},"special_history":{}}
         self.versions=[]
         self.status={}
-        self.pending={}
+        self.next_dispatch=None
         self.observed={}
         self.last_command={}
-        self.blocked={}
         self.occupied_last={}
         self.owned_contexts=set()
         self.dirty=False
@@ -66,9 +68,10 @@ class Controller:
             self.versions=data.get("versions",[])
         else:
             await self.save()
+        self.last_command={i:r["sent_at"] for i,r in self.runtime["commands"].items() if number(r.get("sent_at")) is not None}
         self.refresh_discovery()
         self.refresh_monitors()
-        self.unsub.append(async_track_time_interval(self.hass,self._timer,timedelta(seconds=15)))
+        self.unsub.append(async_track_time_interval(self.hass,self._timer,timedelta(seconds=1)))
         self.unsub.append(async_track_time_interval(self.hass,self._relay_timer,timedelta(seconds=5)))
         self.unsub.append(self.hass.bus.async_listen(EVENT_STATE_CHANGED,self.on_state_change))
         self.unsub.append(self.hass.bus.async_listen("zigbee_sensor_monitor_report",self.on_sensor_report))
@@ -95,18 +98,38 @@ class Controller:
             if new["settings"]["adaptive_recovery_enabled"] or new["settings"]["demand_management_enabled"]:
                 raise ValueError("Adaptive recovery and demand management are not implemented in this release")
             old=self.config
+            # Existing explicit assignments remain visible after upgrades, but
+            # a new explicit action must be verified against the head's node.
+            for h in new["heads"]:
+                before=next((x for x in old["heads"] if x["entity_id"]==h["entity_id"]),{})
+                for kind in ("temperature","humidity"):
+                    key=kind+"_push_action";value=h[key]
+                    if value not in ("","auto") and value!=before.get(key):
+                        expected=self.esphome_links(h)["expected"][kind]
+                        if not expected or value!=expected:
+                            raise ValueError(f"{h['name']}: action does not belong to the verified ESPHome node; use Auto-discover")
             new["revision"]=old["revision"]+1
             versions=(self.versions+[{"saved_at":time.time(),"config":deepcopy(old)}])[-30:]
             ids={h["id"] for h in new["heads"]}
             runtime=deepcopy(self.runtime)
             runtime["overrides"]={i:v for i,v in runtime["overrides"].items() if i in ids}
-            runtime["ramps"]={}
+            # Preserve unaffected recovery clocks and command acknowledgement history.
+            matched={h["id"] for h in new["heads"] if any(x["id"]==h["id"] and x["entity_id"]==h["entity_id"] for x in old["heads"])}
+            runtime["ramps"]={i:v for i,v in runtime["ramps"].items() if i in matched}
+            for i,r in runtime["ramps"].items():
+                old_h=by_id(old["heads"],i);new_h=by_id(new["heads"],i)
+                before=effective_settings(old,old_h)["ramp_interval_minutes"]*60;after=effective_settings(new,new_h)["ramp_interval_minutes"]*60
+                if "last_step_at" not in r:r["last_step_at"]=r.get("next_at",time.time())-before
+                r["next_at"]=r["last_step_at"]+after
+            runtime["commands"]={i:v for i,v in runtime.get("commands",{}).items() if i in matched}
+            runtime["special_history"]={i:v for i,v in runtime.get("special_history",{}).items() if by_id(new["specials"],i)}
             runtime["specials"]={i:v for i,v in runtime["specials"].items() if by_id(new["specials"],i)}
             # Persist the complete transaction once, before changing live state.
             await self.store.async_save({"config":new,"runtime":runtime,"versions":versions})
             self.config=new;self.versions=versions;self.runtime=runtime;self.dirty=False
             self.started=time.time()
-            self.pending.clear();self.observed.clear();self.blocked.clear()
+            self.observed.clear();self.next_dispatch=None
+            self.last_command={i:v for i,v in self.last_command.items() if i in matched}
             self.refresh_discovery()
             self.refresh_monitors()
             if self.payload_sync:self.payload_sync()
@@ -131,11 +154,52 @@ class Controller:
     def actual_sensor(self,h,key):
         """Explicit sensors or source of existing mapped alias, never use alias heartbeat as freshness."""
         if h.get(key):return h[key]
-        base=h["entity_id"].removeprefix("climate.").removesuffix("_climate")
-        suffix="temperature" if key=="temperature_entity" else "humidity"
-        s=self.state(f"sensor.{base}_remote_{suffix}")
-        e=s.attributes.get("source_entity_id") if s else None
-        return e if isinstance(e,str) and e.startswith("sensor.") else None
+        kind="temperature" if key=="temperature_entity" else "humidity"
+        return existing_source(self.state,alias_id(h,kind))
+
+    def esphome_links(self,h,include_selector=False):
+        reg=er.async_get(self.hass)
+        e=reg.async_get(h["entity_id"])
+        entry=self.hass.config_entries.async_get_entry(e.config_entry_id) if e and e.config_entry_id else None
+        node=resolve_node(e,entry)
+        # ESPHome service addresses are node-wide: two configured heads sharing
+        # one node are ambiguous and must not both receive the same report.
+        shared=False
+        if node:
+            for other in self.config["heads"]:
+                if other["entity_id"]==h["entity_id"]:continue
+                oe=reg.async_get(other["entity_id"])
+                if not oe:continue
+                other_entry=self.hass.config_entries.async_get_entry(oe.config_entry_id) if oe.config_entry_id else None
+                if oe.config_entry_id==e.config_entry_id or resolve_node(oe,other_entry)==node:
+                    shared=True;break
+        expected={k:action_for(node,k) for k in ("temperature","humidity")}
+        available={k:bool(v and self.hass.services.has_service(*v.split(".",1))) for k,v in expected.items()}
+        result={"node":node,"expected":expected,"available":available,"shared_node":shared}
+        if include_selector:
+            choices=select_candidates(e,reg.entities.values(),self.state) if node and not shared else []
+            result["selector"]=choices[0] if len(choices)==1 else None
+            result["selector_ambiguous"]=len(choices)>1
+            internal=self.state(h.get("internal_entity"))
+            result["internal"]=internal.state if internal else None
+        return result
+
+    def resolve_push(self,h,kind):
+        return action_resolution(h,kind,self.esphome_links(h))
+
+    def migration_preview(self):
+        return migration_preview(self.config["heads"],er.async_get(self.hass),self.state,DOMAIN)
+
+    async def select_temperature_source(self,head_id,option):
+        h=self.find_head(head_id)
+        if not h:raise ValueError("Unknown head")
+        link=self.esphome_links(h,True);selector=link.get("selector")
+        if not selector or selector["selected"] in (None,"unknown","unavailable") or option not in selector["options"]:
+            raise ValueError("Temperature source is not available for the associated device")
+        if not self.hass.services.has_service("select","select_option"):
+            raise ValueError("Select action unavailable")
+        await self.hass.services.async_call("select","select_option",
+            {"entity_id":selector["entity_id"],"option":option},blocking=True)
 
     def refresh_monitors(self):
         self.monitor_index=monitor_index(er.async_get(self.hass).entities.values(),self.state)
@@ -341,7 +405,7 @@ class Controller:
     @callback
     def on_state_change(self,event):
         ident=event.data.get("entity_id")
-        if self.payload_sync and ident in self.monitor_entities:
+        if self.payload_sync and (ident in self.monitor_entities or ident in self.tracked and ident.startswith("sensor.")):
             self.payload_sync()
         if ident not in self.tracked:return
         old=event.data.get("old_state");new=event.data.get("new_state")
@@ -374,7 +438,7 @@ class Controller:
         last=self.occupied_last.get(h["id"],0)
         return now-last<settings["occupancy_grace_minutes"]*60
 
-    def explicit_override(self,h,temperature,duration=None,next_schedule=None):
+    def explicit_override(self,h,temperature,duration=None,next_schedule=None,origin="explicit"):
         assert_temp(temperature)
         s=self.state(h["entity_id"])
         if not s or s.state not in ("heat","cool"):raise ValueError("Head must have Heat or Cool selected")
@@ -387,12 +451,13 @@ class Controller:
             boundary=next_boundary(self.config,now)
             if boundary:expiry=min(expiry,boundary) if expiry else boundary
         self.runtime["overrides"][h["id"]]={"target_f":temperature,"mode":s.state,"expires":expiry,"created":ts,
-            "until_schedule":bool(next_schedule)}
+            "until_schedule":bool(next_schedule),"origin":origin}
         self.runtime["ramps"].pop(h["id"],None);self.dirty=True
 
     def expire(self,now,home):
         for ident,s in list(self.runtime["specials"].items()):
             if s.get("end") is not None and s["end"]<=now:
+                self.runtime["special_history"][ident]={**s,"status":"expired","ended":now}
                 self.runtime["specials"].pop(ident);self.dirty=True
         for ident,o in list(self.runtime["overrides"].items()):
             if (o.get("expires") is not None and o["expires"]<=now) or (home in ("standby","hibernate") and self.config["settings"]["manual_cancel_on_away"]):
@@ -407,7 +472,7 @@ class Controller:
             self.runtime["local_home_state"]=value;self.dirty=True
 
     async def _timer(self,now):
-        if not self.closed and time.time()-self.last_eval>=self.config["settings"]["evaluation_seconds"]:
+        if not self.closed and (time.time()-self.last_eval>=self.config["settings"]["evaluation_seconds"] or (self.next_dispatch is not None and time.time()>=self.next_dispatch)):
             await self.tick()
 
     async def tick(self):
@@ -429,12 +494,16 @@ class Controller:
         if hc and hc<=now:
             if may_write:
                 await self.set_home_state("active")
+                special=self.runtime.pop("homecoming_special",None)
+                if special and by_id(cfg["specials"],special["id"]) and special["end"]>now:
+                    self.runtime["specials"][special["id"]]={"start":now,"end":special["end"]}
+                    self.runtime["special_history"][special["id"]]={"start":now,"end":special["end"],"status":"scheduled","activated_at":now}
                 self.runtime["homecoming"]=None;self.dirty=True;home=self.home_state()
             elif cfg["operating_mode"]!="managed":
-                self.runtime["homecoming"]=None;self.runtime["homecoming_missed"]=now;self.dirty=True
+                self.runtime["homecoming"]=None;self.runtime["homecoming_special"]=None;self.runtime["homecoming_missed"]=now;self.dirty=True
                 self.decisions.append((now,"home",{"reason":"Homecoming not executed in Monitor Only or Paused"}))
-        wrote=False;last_global=max(self.last_command.values(),default=0)
-        for h in cfg["heads"]:
+        wrote=False;last_global=max(self.last_command.values(),default=0);self.next_dispatch=None
+        for h in sorted(cfg["heads"],key=lambda h:self.last_command.get(h["id"],0)):
             ident=h["id"];s=self.state(h["entity_id"]);pref=effective_settings(cfg,h)
             mode=s.state if s else "unavailable"
             attrs=s.attributes if s else {}
@@ -443,27 +512,35 @@ class Controller:
             room,source,age=self.read_room(h,pref,diagnostic["temperature"])
             occ=self.occupancy(h,pref,now)
             old=self.observed.get(ident)
-            pending=self.pending.get(ident)
-            # Acknowledge native quantized temperature. No repeat retries on silent failure.
-            if pending:
-                if current is not None and abs(current-pending["target_f"])<=0.26:
-                    self.pending.pop(ident,None);pending=None
-                elif now-pending["sent"]>90:
-                    self.pending.pop(ident,None);pending=None;self.blocked[ident]="Command not confirmed; inspect and reconcile"
+            previous_command=self.runtime["commands"].get(ident)
+            command,event=observe(previous_command,now,mode,current,pref)
+            if command is not None:self.runtime["commands"][ident]=command
+            if event:
+                self.dirty=True
+                self.command_event(h,now,event,command,room)
+                if event=="confirmed":
+                    plan=command.get("plan") or {}
+                    if plan.get("ramping"):
+                        self.runtime["ramps"][ident]={**{k:plan[k] for k in ("target_f","mode","started") if k in plan},"last_step_at":now,"next_at":now+pref["ramp_interval_minutes"]*60}
+                    else:self.runtime["ramps"].pop(ident,None)
             changed=old is not None and current is not None and old[0] is not None and abs(current-old[0])>0.3 and old[1]==mode
-            if changed and not pending and may_write and h["enabled"] and pref["manual_detection"] and home=="active":
-                # An acknowledged echo must never be interpreted as a manual change.
-                last=self.last_command.get(ident,0)
-                if now-last>90 and mode in ("heat","cool") and 45<=current<=95 and not (s and s.context.id in self.owned_contexts):
-                    existing=self.runtime["overrides"].get(ident)
-                    self.explicit_override(h,current)
-                    if existing and not pref["manual_reset_expiry"]:
-                        self.runtime["overrides"][ident]["expires"]=existing.get("expires")
+            context_owned=bool(s and (s.context.id in self.owned_contexts or getattr(s.context,"parent_id",None) in self.owned_contexts))
+            if changed and may_write and h["enabled"] and pref["manual_detection"] and home=="active" and mode in ("heat","cool") and 45<=current<=95:
+                if safe_to_detect_override(command,now,self.last_command.get(ident,0),pref,context_owned) and not event:
+                    # A known expected value (even an old echo) is not evidence of manual operation.
+                    if not command or not command_confirmed(current,command.get("expected_f"),pref["confirmation_tolerance_f"]):
+                        existing=self.runtime["overrides"].get(ident)
+                        self.explicit_override(h,current,origin="external_setpoint_detected")
+                        if existing and not pref["manual_reset_expiry"]:self.runtime["overrides"][ident]["expires"]=existing.get("expires")
+                        self.command_event(h,now,"external_setpoint_detected",{"reported_f":current,"before_f":old[0]},room)
             self.observed[ident]=(current,mode)
             preview_only=cfg["operating_mode"]=="monitor" and not h["enabled"]
             decision=resolve(cfg,{**h,"enabled":True} if preview_only else h,mode,home,dt,occ,self.runtime["specials"],self.runtime["overrides"].get(ident))
             result={**decision,"entity_id":h["entity_id"],"name":h["name"],"mode":mode,
-                    "room_f":room,"sensor_source":source,"sensor_age_minutes":age,"setpoint_f":current,
+                    "room_f":room,"head_current_f":to_f(attrs.get("current_temperature"),unit),"sensor_source":source,"sensor_age_minutes":age,"setpoint_f":current,
+                    "rated_heat_btu_h":h.get("rated_heat_btu_h"),"rated_cool_btu_h":h.get("rated_cool_btu_h"),
+                    "command":{k:v for k,v in (command or {}).items() if k!="plan"},
+                    "ramp_interval_minutes":pref["ramp_interval_minutes"],"ramp_strategy":pref["ramp_strategy"],
                     "measurements":diagnostic,"humidity":diagnostic["humidity"]["value"],
                     "sensor_delivery":{kind:self.relay.overview(h,kind,now) for kind in ("temperature","humidity")},
                     "occupied":occ,"hvac_action":attrs.get("hvac_action"),"ramping":False,"preview_only":preview_only,
@@ -478,49 +555,96 @@ class Controller:
                 else:
                     prev=self.runtime["ramps"].get(ident) if may_write else None
                     plan=ramp_plan(mode,safe_f,current,room,now,pref,prev,decision["source"])
-                    result.update({"ramping":plan["ramping"],"ramp_status":plan["status"],"next_f":plan.get("next_f"),"next_at":plan.get("next_at")})
-                    if ident in self.blocked:result["runtime_status"]=self.blocked[ident]
-                    elif pending:result["runtime_status"]="awaiting_confirmation"
-                    elif may_write:
-                        if self.val(h.get("standby_entity"))=="on" or self.val(h.get("defrost_entity"))=="on" or self.val(h.get("preheat_entity"))=="on":
-                            result["runtime_status"]="equipment_standby_or_transition"
-                        else:
-                            if plan["status"]=="waiting_for_fresh_temperature" and plan["ramping"]:
-                                self.runtime["ramps"][ident]={k:plan[k] for k in ("target_f","mode","started","next_at")};self.dirty=True
-                            step=plan.get("next_f")
-                            native=equipment_target(step,unit,attrs.get("min_temp"),attrs.get("max_temp"),attrs.get("target_temp_step")) if step is not None else None
-                            if native is not None and abs(to_f(native,unit)-current)>0.26:
-                                if not wrote and now-last_global>=settings["command_spacing_seconds"] and now-self.last_command.get(ident,0)>=300:
-                                    context=Context()
-                                    if len(self.owned_contexts)>512:self.owned_contexts.clear()
-                                    self.owned_contexts.add(context.id)
-                                    # Recheck before sending, never change a unit's mode or power.
-                                    live=self.state(h["entity_id"])
-                                    if not live or live.state!=mode or self.config["operating_mode"]!="managed" or to_f(live.attributes.get("temperature"),unit)!=current:continue
-                                    self.pending[ident]={"target_f":to_f(native,unit),"sent":now}
-                                    self.last_command[ident]=now;wrote=True
-                                    try:
-                                        await self.hass.services.async_call("climate","set_temperature",{"entity_id":h["entity_id"],"temperature":native},blocking=True,context=context)
-                                        result["runtime_status"]="command_sent"
-                                        if plan["ramping"]:
-                                            self.runtime["ramps"][ident]={k:plan[k] for k in ("target_f","mode","started","next_at")}
-                                        else:self.runtime["ramps"].pop(ident,None)
-                                        self.dirty=True
-                                    except Exception:
-                                        self.pending.pop(ident,None);self.blocked[ident]="Command failed; inspect and reconcile"
-                                        result["runtime_status"]=self.blocked[ident];_LOGGER.exception("Setpoint command failed")
-                                else:result["runtime_status"]="command_spacing"
-                            elif not plan["ramping"]:
-                                if self.runtime["ramps"].pop(ident,None):self.dirty=True
-                                result["runtime_status"]="at_setpoint"
-                            else:result["runtime_status"]=plan["status"]
+                    proposed=plan.get("planned_f",plan.get("next_f"))
+                    planned_native=equipment_target(proposed,unit,attrs.get("min_temp"),attrs.get("max_temp"),attrs.get("target_temp_step")) if proposed is not None else None
+                    result.update({"ramping":plan["ramping"],"ramp_status":plan["status"],"ramp_trigger":plan.get("trigger"),
+                        "next_f":to_f(planned_native,unit),"raw_next_f":proposed,"next_at":plan.get("next_at"),"recovery_started":plan.get("started")})
+                    phase=(command or {}).get("phase")
+                    # An exhausted retry belongs to a particular policy target. A changed
+                    # policy may supersede it; still wait for any in-flight write to settle.
+                    if phase in ("retry_wait","cooldown","held") and not command_confirmed(safe_f,command.get("target_f"),1e-6):
+                        command={**command,"phase":"cancelled","failure":"policy_target_changed","cancelled_at":now}
+                        self.runtime["commands"][ident]=command;self.command_event(h,now,"superseded",command,room);self.dirty=True
+                        phase="cancelled"
+                        result["command"]={k:v for k,v in command.items() if k!="plan"}
+                    result["confirmation_tolerance_f"]=pref["confirmation_tolerance_f"]
+                    if phase in BUSY:
+                        result["next_f"]=command.get("expected_f")
+                        if phase in ("retry_wait","cooldown"):result["next_command_at"]=eligible_at(command,now,self.last_command.get(ident,0),last_global,pref,settings["command_spacing_seconds"])
+                    if phase=="pending":result["runtime_status"]="awaiting_confirmation"
+                    elif phase=="held":result["runtime_status"]="command_failure_hold"
+                    elif not may_write:pass
+                    elif self.val(h.get("standby_entity"))=="on" or self.val(h.get("defrost_entity"))=="on" or self.val(h.get("preheat_entity"))=="on":
+                        result["runtime_status"]="equipment_standby_or_transition"
+                    else:
+                        if plan["status"]=="waiting_for_fresh_temperature" and plan["ramping"] and not prev:
+                            # Freshness wait isn't an executed step. Do not advance the clock.
+                            result["runtime_status"]=plan["status"]
+                        step=plan.get("next_f")
+                        # Retry the same equipment request, not a new room-anchored step.
+                        if phase in ("retry_wait","cooldown") and step is not None:
+                            step=command.get("expected_f")
+                            plan=command.get("plan") or plan
+                        native=equipment_target(step,unit,attrs.get("min_temp"),attrs.get("max_temp"),attrs.get("target_temp_step")) if step is not None else None
+                        expected=to_f(native,unit) if native is not None else None
+                        already_applied=phase=="confirmed" and command.get("mode")==mode and command_confirmed(expected,command.get("expected_f"),1e-6) and command_confirmed(current,expected,pref["confirmation_tolerance_f"])
+                        # Keep the original write deadband independent of confirmation tolerance;
+                        # a 0.5°F requested change must still be sent even if tolerance is 0.6°F.
+                        if expected is not None and abs(expected-current)>0.26 and not already_applied:
+                            due=eligible_at(command,now,self.last_command.get(ident,0),last_global,pref,settings["command_spacing_seconds"])
+                            if due is not None and due<=now and not wrote:
+                                live=self.state(h["entity_id"])
+                                if not live or live.state!=mode or self.config["operating_mode"]!="managed" or to_f(live.attributes.get("temperature"),unit)!=current:continue
+                                context=Context()
+                                if len(self.owned_contexts)>512:self.owned_contexts.clear()
+                                self.owned_contexts.add(context.id)
+                                record=attempted(command,now,mode,expected,native,current,plan,safe_f,pref)
+                                self.runtime["commands"][ident]=record;self.last_command[ident]=now;last_global=now;wrote=True;self.dirty=True
+                                self.command_event(h,now,"command_sent",record,room)
+                                try:
+                                    await self.hass.services.async_call("climate","set_temperature",{"entity_id":h["entity_id"],"temperature":native},blocking=True,context=context)
+                                    result["runtime_status"]="command_sent"
+                                except Exception:
+                                    record=failed(record,time.time(),pref,"service_call_failed");self.runtime["commands"][ident]=record
+                                    result["runtime_status"]="command_"+record["phase"];self.command_event(h,time.time(),"service_call_failed",record,room)
+                                    _LOGGER.exception("Setpoint command failed")
+                                result["command"]={k:v for k,v in record.items() if k!="plan"}
+                            else:
+                                if due is not None:
+                                    due=max(due,last_global+settings["command_spacing_seconds"] if wrote else due)
+                                    self.next_dispatch=due if self.next_dispatch is None else min(due,self.next_dispatch)
+                                    result["next_command_at"]=due
+                                result["runtime_status"]="command_"+phase if phase in ("retry_wait","cooldown") else "command_spacing"
+                        elif not plan["ramping"]:
+                            if phase in ("retry_wait","cooldown"):
+                                self.runtime["commands"][ident]={**command,"phase":"cancelled","failure":"no_longer_needed"};self.dirty=True
+                            if self.runtime["ramps"].pop(ident,None):self.dirty=True
+                            result["runtime_status"]="at_setpoint"
+                        else:result["runtime_status"]=plan["status"]
             previous=self.status.get(ident)
             if previous is None or any(previous.get(k)!=result.get(k) for k in ("desired_f","source","reason","ramping","runtime_status","next_f")):
                 self.decisions.append((now,ident,result.copy()))
             self.status[ident]=result
         self.status={i:v for i,v in self.status.items() if any(h["id"]==i for h in cfg["heads"])}
         if self.dirty:await self.save()
+        if self.payload_sync:self.payload_sync()
         await self.collect(now)
+
+    def command_event(self,h,now,event,record,room):
+        data={k:v for k,v in record.items() if k!="plan"}
+        pump=by_id(self.config["pumps"],h.get("pump"))
+        data.update({"event_type":event,"name":h["name"],"entity_id":h["entity_id"],"pump":h.get("pump"),"room_f":room,
+                     "power_w":self.power(pump.get("power_entity")) if pump else None,"reason":event})
+        if pump:
+            states=[self.state(q["entity_id"]) for q in self.config["heads"] if q.get("pump")==pump["id"]]
+            data["active_heads"]=sum(x.attributes.get("hvac_action") in ("heating","cooling") for x in states if x)
+        if self.config["settings"]["telemetry_enabled"]:self.decisions.append((now,h["id"],data))
+
+    def retry_failed(self,head_id=None):
+        for ident,record in list(self.runtime["commands"].items()):
+            if (head_id is None or ident==head_id) and record.get("phase") in ("retry_wait","cooldown","held"):
+                # Retain the last expected value for echo attribution; allow a new attempt.
+                self.runtime["commands"][ident]={**record,"phase":"reconciled","retry_at":None};self.dirty=True
 
     def entity_snapshot(self,e):
         s=self.state(e)
@@ -559,6 +683,9 @@ class Controller:
             v={**st,"floor":self.head_floor(h),"pump":h.get("pump"),"sampled_at":now,
                 "entity_id":h["entity_id"],"mode":state.state if state else "unavailable",
                 "hvac_action":state.attributes.get("hvac_action") if state else None,
+                "setpoint_f":to_f(state.attributes.get("temperature"),self.system_unit()) if state else None,
+                "head_current_f":to_f(state.attributes.get("current_temperature"),self.system_unit()) if state else None,
+                "rated_heat_btu_h":h.get("rated_heat_btu_h"),"rated_cool_btu_h":h.get("rated_cool_btu_h"),
                 "humidity":st.get("humidity")}
             if settings["occupancy_telemetry"]:
                 v["occupancy_entities"]={e:self.entity_snapshot(e) for e in set(h.get("occupancy_entities",[])+discover.get("occupancy_entities",[]))}

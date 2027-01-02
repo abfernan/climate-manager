@@ -9,7 +9,7 @@ import logging
 import voluptuous as vol
 from homeassistant.core import SupportsResponse
 from homeassistant.helpers import entity_registry as er
-from .sensor import payload_unique_id
+from .sensor import payload_unique_id, policy_unique_id
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.components import frontend, panel_custom, websocket_api
 from homeassistant.components.http import StaticPathConfig
@@ -17,14 +17,14 @@ from homeassistant.util import dt as dt_util
 from .const import DOMAIN, VERSION, PANEL
 from .controller import Controller
 from .equipment import indoor_statistics
-from .policy import by_id, validate_config, resolve, period_for, effective_settings
+from .policy import by_id, validate_config, resolve, period_for, effective_settings, number, ramp_plan
 
 _LOGGER=logging.getLogger(__name__)
 ASSET_PATH="/climate_manager_assets"
 SVC_QUERIES=("get_heads","get_head","get_heat_pumps","get_heat_pump","get_profiles","get_floors",
              "get_policy","get_special_schedules","get_health","simulate_policy")
 SVC_CONTROLS=("set_home_state","activate_special_schedule","deactivate_special_schedule","set_manual_override",
-              "clear_manual_override","schedule_homecoming","reconcile")
+              "clear_manual_override","schedule_homecoming","reconcile","evaluate_now","retry_failed_commands","resume_all_schedules","deactivate_all_schedules","extend_special_schedule")
 
 def controller(hass):
     c=hass.data.get(DOMAIN,{}).get("controller")
@@ -64,8 +64,11 @@ def current_view(c,include_inventory=True):
     reg=er.async_get(c.hass)
     view["payload_entities"]={h["id"]:{kind:reg.async_get_entity_id("sensor",DOMAIN,payload_unique_id(h["entity_id"],kind))
                            for kind in ("temperature","humidity")} for h in c.config["heads"]}
+    view["policy_entities"]={h["id"]:reg.async_get_entity_id("sensor",DOMAIN,policy_unique_id(h["entity_id"])) for h in c.config["heads"]}
     view["sensor_delivery"]={h["id"]:{kind:c.relay.overview(h,kind) for kind in ("temperature","humidity")} for h in c.config["heads"]}
-    view["push_actions"]={kind:sorted("esphome."+name for name in c.hass.services.async_services().get("esphome",{}) if name.endswith("_report_"+kind)) for kind in ("temperature","humidity")}
+    view["esphome_links"]={h["id"]:c.esphome_links(h,True) for h in c.config["heads"]}
+    view["legacy_migration"]=c.migration_preview()
+    view["resolved_mappings"]={h["id"]:{kind:c.measurement(h,kind,effective_settings(c.config,h)) for kind in ("temperature","humidity")} for h in c.config["heads"]}
     if include_inventory:view["inventory"]=c.inventory()
     return view
 
@@ -105,7 +108,7 @@ def query(c,name,data):
     if name=="get_special_schedules":return {"specials":cfg["specials"],"runtime":c.runtime["specials"]}
     if name=="get_health":
         return {"sensor_diagnostics":{k:v.get("measurements",{}) for k,v in c.status.items()},
-                "heads":{k:v for k,v in c.status.items() if v.get("sensor_source")=="unavailable" or v.get("mode") in ("unavailable","unknown") or "failed" in v.get("runtime_status","") or "confirmed" in v.get("runtime_status","")},
+                "heads":{k:v for k,v in c.status.items() if v.get("sensor_source")=="unavailable" or v.get("mode") in ("unavailable","unknown") or "failed" in v.get("runtime_status","") or v.get("runtime_status") in ("command_failure_hold","command_retry_wait","command_cooldown","awaiting_confirmation")},
                 "storage":c.storage_status,"conflicts":[p for p in current_view(c)["pumps"] if p["conflict"]]}
     if name=="simulate_policy":
         draft=data.get("config") or cfg;validate_config(draft)
@@ -120,8 +123,14 @@ def query(c,name,data):
             active={k:v for k,v in active.items() if k in data["special_ids"]}
         hs=draft["heads"]
         if data.get("entity_id"):hs=[h for h in hs if h["entity_id"]==data["entity_id"]]
-        return {"decisions":[{"entity_id":h["entity_id"],"name":h["name"],**resolve(draft,{**h,"enabled":True},data.get("hvac_mode") or c.val(h["entity_id"]),data.get("home_state") or c.home_state(),dt,
-                     data.get("occupied",c.status.get(h["id"],{}).get("occupied")),active,c.runtime["overrides"].get(h["id"]))} for h in hs]}
+        decisions=[]
+        for h in hs:
+            mode=data.get("hvac_mode") or c.val(h["entity_id"])
+            decision=resolve(draft,{**h,"enabled":True},mode,data.get("home_state") or c.home_state(),dt,data.get("occupied",c.status.get(h["id"],{}).get("occupied")),active,c.runtime["overrides"].get(h["id"]))
+            st=c.status.get(h["id"],{})
+            plan=ramp_plan(mode,decision["desired_f"],st.get("setpoint_f"),st.get("room_f"),dt.timestamp(),effective_settings(draft,h),source=decision["source"])
+            decisions.append({"entity_id":h["entity_id"],"name":h["name"],**decision,"recovery_preview":plan})
+        return {"decisions":decisions}
     raise ValueError("Unknown query")
 
 async def control(c,name,data):
@@ -130,13 +139,25 @@ async def control(c,name,data):
         elif name=="activate_special_schedule":
             ident=data["special_id"];s=by_id(c.config["specials"],ident)
             if not s:raise ValueError("Unknown Special Schedule")
-            start=float(data.get("start",time.time()))
-            duration=float(data.get("duration_minutes",s["default_minutes"]))
+            start=number(data.get("start",time.time()))
+            duration=number(data.get("duration_minutes",s["default_minutes"]))
             end=data.get("end")
-            end=float(end) if end is not None else start+duration*60 if duration else None
-            if duration<0 or duration>525600 or start<0 or (end is not None and end<=start):raise ValueError("Invalid schedule timing")
+            if start is None or duration is None:raise ValueError("Invalid schedule timing")
+            if end is not None and number(end) is None:raise ValueError("Invalid expiry")
+            end=number(end) if end is not None else start+duration*60 if duration else None
+            if duration<0 or duration>525600 or start<0 or start>time.time()+366*86400 or (end is not None and (end<=max(start,time.time()) or end-start>366*86400)):raise ValueError("Invalid schedule timing")
             c.runtime["specials"][ident]={"start":start,"end":end}
-        elif name=="deactivate_special_schedule":c.runtime["specials"].pop(data["special_id"],None)
+            c.runtime["special_history"][ident]={"start":start,"end":end,"status":"scheduled","activated_at":time.time()}
+        elif name in ("deactivate_special_schedule","deactivate_all_schedules"):
+            ids=list(c.runtime["specials"]) if name=="deactivate_all_schedules" else [data["special_id"]]
+            for ident in ids:
+                run=c.runtime["specials"].pop(ident,None)
+                if run:c.runtime["special_history"][ident]={**run,"status":"deactivated","ended":time.time()}
+        elif name=="extend_special_schedule":
+            ident=data["special_id"]; run=c.runtime["specials"].get(ident); duration=number(data.get("duration_minutes"))
+            if not run or run.get("end") is None or run["end"]<=time.time() or duration is None or not 1<=duration<=525600 or run["end"]+duration*60-time.time()>366*86400:raise ValueError("Choose an active finite schedule and a valid duration")
+            run["end"]+=duration*60
+            c.runtime["special_history"][ident]={**run,"status":"extended","activated_at":time.time()}
         elif name=="set_manual_override":
             h=c.find_head(data["entity_id"])
             if not h:raise ValueError("Unknown head")
@@ -145,14 +166,27 @@ async def control(c,name,data):
             h=c.find_head(data["entity_id"])
             if not h:raise ValueError("Unknown head")
             c.runtime["overrides"].pop(h["id"],None);c.runtime["ramps"].pop(h["id"],None)
+            c.retry_failed(h["id"])
+        elif name=="resume_all_schedules":
+            c.runtime["overrides"].clear();c.runtime["ramps"].clear();c.retry_failed()
         elif name=="schedule_homecoming":
             t=data.get("start")
-            if t is not None and float(t)<=time.time():raise ValueError("Choose a future recovery start")
-            c.runtime["homecoming"]=float(t) if t is not None else None
-        elif name=="reconcile":
-            c.blocked.clear() # explicit request to retry after inspecting a failure
+            if t is not None and (number(t) is None or not time.time()<number(t)<time.time()+366*86400):raise ValueError("Choose a future recovery start")
+            special_run=None
+            if t is not None and data.get("special_id"):
+                ident=data["special_id"];end=number(data.get("end"))
+                special=by_id(c.config["specials"],ident)
+                if not special or "active" not in special["states"] or end is None or not number(t)<end<number(t)+366*86400:raise ValueError("Choose an Active-eligible Special Schedule and expiry after recovery start")
+                special_run={"id":ident,"end":end}
+            c.runtime["homecoming"]=number(t)
+            c.runtime["homecoming_special"]=special_run
+        elif name in ("reconcile","retry_failed_commands"):
+            h=c.find_head(data["entity_id"]) if data.get("entity_id") else None
+            if data.get("entity_id") and not h:raise ValueError("Unknown head")
+            c.retry_failed(h["id"] if h else None)
+        elif name=="evaluate_now":pass
         else:raise ValueError("Unknown control action")
-        await c.save()
+        if name!="evaluate_now":await c.save()
     await c.tick()
     return {"ok":True}
 
@@ -186,6 +220,16 @@ async def ws_control(hass,connection,msg):
     try:connection.send_result(msg["id"],await control(controller(hass),msg["action"],msg["data"]))
     except Exception as exc:result_error(connection,msg,exc)
 
+@websocket_api.websocket_command({vol.Required("type"):DOMAIN+"/select_temperature_source",vol.Required("head_id"):str,vol.Required("option"):str})
+@websocket_api.async_response
+async def ws_select_temperature_source(hass,connection,msg):
+    if not check_ws(connection,msg):return
+    try:
+        c=controller(hass)
+        await c.select_temperature_source(msg["head_id"],msg["option"])
+        connection.send_result(msg["id"],current_view(c))
+    except Exception as exc:result_error(connection,msg,exc)
+
 @websocket_api.websocket_command({vol.Required("type"):DOMAIN+"/rediscover"})
 @websocket_api.async_response
 async def ws_rediscover(hass,connection,msg):
@@ -215,6 +259,17 @@ async def ws_energy_overview(hass,connection,msg):
         result=await hass.async_add_executor_job(c.telemetry.energy_overview,ids,start.timestamp(),end.timestamp())
         result.update({"period":period,"start":start.isoformat(),"end":end.isoformat()})
         connection.send_result(msg["id"],result)
+    except Exception as exc:result_error(connection,msg,exc)
+
+@websocket_api.websocket_command({vol.Required("type"):DOMAIN+"/pump_detail",vol.Required("pump"):str,vol.Required("start"):vol.Coerce(float),vol.Required("end"):vol.Coerce(float)})
+@websocket_api.async_response
+async def ws_pump_detail(hass,connection,msg):
+    if not check_ws(connection,msg):return
+    try:
+        c=controller(hass);start,end=number(msg["start"]),number(msg["end"])
+        if not by_id(c.config["pumps"],msg["pump"]) or start is None or end is None or not 0<end-start<=7*86400+3600 or end>time.time()+600:raise ValueError("Choose a valid heat pump and up to seven days")
+        value=await hass.async_add_executor_job(c.telemetry.pump_detail,msg["pump"],start,end,c.config["settings"]["demand_reference_f"])
+        connection.send_result(msg["id"],value)
     except Exception as exc:result_error(connection,msg,exc)
 
 @websocket_api.websocket_command({vol.Required("type"):DOMAIN+"/history",vol.Optional("days",default=7):vol.All(int,vol.Range(min=1,max=90))})
@@ -250,7 +305,7 @@ async def ws_restore(hass,connection,msg):
 
 async def async_setup(hass,config):
     hass.data.setdefault(DOMAIN,{})
-    for fn in (ws_get,ws_save,ws_query,ws_control,ws_rediscover,ws_sensor_overview,ws_energy_overview,ws_history,ws_export,ws_restore):
+    for fn in (ws_get,ws_save,ws_query,ws_control,ws_select_temperature_source,ws_rediscover,ws_sensor_overview,ws_energy_overview,ws_pump_detail,ws_history,ws_export,ws_restore):
         websocket_api.async_register_command(hass,fn)
 
     schemas={
@@ -264,7 +319,9 @@ async def async_setup(hass,config):
         "deactivate_special_schedule":vol.Schema({vol.Required("special_id"):str}),
         "set_manual_override":vol.Schema({vol.Required("entity_id"):str,vol.Required("temperature_f"):vol.Coerce(float),vol.Optional("duration_minutes"):vol.All(vol.Coerce(int),vol.Range(min=0,max=10080)),vol.Optional("next_schedule"):bool}),
         "clear_manual_override":vol.Schema({vol.Required("entity_id"):str}),
-        "schedule_homecoming":vol.Schema({vol.Optional("start"):vol.Coerce(float)}),
+        "schedule_homecoming":vol.Schema({vol.Optional("start"):vol.Coerce(float),vol.Optional("special_id"):str,vol.Optional("end"):vol.Coerce(float)}),
+        "extend_special_schedule":vol.Schema({vol.Required("special_id"):str,vol.Required("duration_minutes"):vol.Coerce(int)}),
+        "retry_failed_commands":vol.Schema({vol.Optional("entity_id"):str}),
     }
     def build_handler(name):
         async def handle(call):
@@ -296,7 +353,7 @@ async def async_setup_entry(hass,entry):
             await hass.http.async_register_static_paths([StaticPathConfig(ASSET_PATH,str(Path(__file__).parent/"frontend"),False)])
             hass.data[DOMAIN]["static_registered"]=True
         await panel_custom.async_register_panel(
-            hass, webcomponent_name="climate-manager-panel", frontend_url_path=PANEL,
+            hass, webcomponent_name="climate-manager-panel-v051", frontend_url_path=PANEL,
             sidebar_title=c.config["sidebar_title"],sidebar_icon=c.config["sidebar_icon"],
             module_url=f"{ASSET_PATH}/panel.js?v={VERSION}",require_admin=True, config={})
     except Exception:

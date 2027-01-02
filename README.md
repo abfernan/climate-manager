@@ -1,12 +1,14 @@
-# Climate Manager for Home Assistant
+# Climate Manager
+
+See [Recovery, command confirmation and analytics (0.5.0)](docs/recovery-and-inspection.md) for new settings, definitions, dashboard entity examples and upgrade checks.
 
 A local, configurable control and analytics layer for multi-zone heat pump systems. It works with existing Home Assistant climate entities and temperature sensor mappings; it does not replace ESPHome or change its firmware.
 
-**Version 0.3.2 is a commissioning pilot with report-aware sensor mappings and measured energy activity diagnostics.** The initial operating mode is Monitor Only, and all imported/new head units start disabled unless explicitly enabled. The release is not yet tested on a live Home Assistant installation. Use it to observe and validate policies before allowing setpoint writes. It is not equipment protection, a freeze-protection system, or a replacement for manufacturer controls.
+**Version 0.5.1 adds an illustrated Help guide to the 0.5.0 controller and inspection features.** Open Help for searchable, numbered, read-only examples of the actual interface, definitions of statuses and calculations, and a complete settings reference. Example data is fictional, and the guide never controls equipment. The initial operating mode is Monitor Only, and all imported/new head units start disabled unless explicitly enabled. The release is not yet tested on a live Home Assistant installation. Use it to observe and validate policies before allowing setpoint writes. It is not equipment protection, a freeze-protection system, or a replacement for manufacturer controls.
 
 ## Install with HACS
 
-The repository owner should publish the root of this project to a **public** GitHub repository, then create a tag/release named `v0.3.2`. Do not publish your household configuration, exported histories, database files, tokens or Home Assistant backups.
+The repository owner should publish the root of this project to a **public** GitHub repository, then create a tag/release named `v0.5.1`. Do not publish your household configuration, exported histories, database files, tokens or Home Assistant backups.
 
 ### First publish (Git and GitHub CLI)
 
@@ -37,7 +39,7 @@ HACS reference: https://hacs.xyz/docs/faq/custom_repositories/ and https://hacs.
 
 ### Upgrade from 0.1.x or 0.2.x
 
-Before updating, download a private configuration backup and make a normal Home Assistant backup. Upload the new repository contents to your existing GitHub repository without removing its license; create release `v0.3.2`. Install the update through HACS and restart Home Assistant. Reload the browser. This release uses the same configuration schema and storage paths: do not delete or recreate the integration, and do not re-import the policy unless restoring a backup.
+Before updating, download a private configuration backup and make a normal Home Assistant backup. Upload the new repository contents to your existing GitHub repository without removing its license; create release `v0.5.1`. Install the update through HACS and restart Home Assistant. Reload the browser. This release uses the same configuration schema and storage paths: do not delete or recreate the integration, and do not re-import the policy unless restoring a backup.
 
 - **Equipment → Head assignments** shows individual and bulk assignment. Save, then check the Overview's connected-head counts. Missing physical associations are deliberately not guessed.
 - Expand an indoor head to see room-specific approved presence sources, additional coverings and opening sensors. The room comes from Home Assistant, or use the room override. Existing selections remain visible for review. Floor names are discovered from HA unless overridden.
@@ -198,7 +200,18 @@ before migrating the remaining heads. No new firmware is required to use the
 Sensors tab. No existing HA numeric alias or ESPHome config is overwritten.
 
 
-## v0.3.2 — Numeric ESPHome push (recommended)
+## v0.4.0 — Device-aware delivery and staged legacy mapping consolidation
+
+See [the migration guide](docs/legacy-mapping-migration.md) before disabling
+Climate Sensor Mapping. Installing this release leaves legacy aliases and
+temperature source selections untouched. Equipment shows resolved mappings,
+device-specific action discovery, live selector state and ownership preview.
+Opt-in compatibility aliases can take over exact conventional entity IDs
+after the previous owner releases them; the integration never removes old
+registry entries automatically. No firmware changes are required for the
+existing report_temperature/report_humidity API contract.
+
+## v0.3.2 — Numeric ESPHome push
 
 The optional text payload approach is superseded by direct numeric push.
 Climate Manager checks the actual monitored report age and calls a selected

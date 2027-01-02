@@ -13,15 +13,17 @@ FIELDS={"temperature":"current_temperature_C","humidity":"current_humidity_pct"}
 def action_valid(action,kind):
     return isinstance(action,str) and re.fullmatch(r"esphome\.[a-z0-9_]+_report_"+kind,action) is not None
 
-def delivery_plan(config,head,kind,measurement,available):
+def delivery_plan(config,head,kind,measurement,available,resolution=None):
     """Pure gating: HA-only timestamps are not verified physical measurements."""
     pref=effective_settings(config,head)
-    action=head.get(kind+"_push_action") or ""
+    action,owned,problem=resolution if resolution is not None else (head.get(kind+"_push_action") or "",True,None)
     limit=min(pref["sensor_push_freshness_minutes"],measurement.get("freshness_limit_minutes",pref["sensor_push_freshness_minutes"]))
     out={"action":action,"limit_minutes":limit,"interval_seconds":pref["sensor_push_interval_seconds"],
          "status":"disabled","value":None,"token":None}
     if not config["settings"]["sensor_push_master"] or not head.get("sensor_push_enabled"):return out
     if config["operating_mode"]=="paused":return {**out,"status":"paused"}
+    if problem:return {**out,"status":problem}
+    if not owned:return {**out,"status":"action_wrong_device"}
     if not action_valid(action,kind):return {**out,"status":"action_not_configured"}
     if not available:return {**out,"status":"action_unavailable"}
     if measurement.get("basis")!="zigbee_report":return {**out,"status":"unverified_source"}
@@ -53,9 +55,10 @@ class SensorRelay:
     def plan(self,h,kind,now):
         pref=effective_settings(self.c.config,h)
         m=self.c.measurement(h,kind,pref,now)
-        action=h.get(kind+"_push_action") or ""
+        resolution=self.c.resolve_push(h,kind)
+        action=resolution[0]
         available=action_valid(action,kind) and self.c.hass.services.has_service(*action.split(".",1))
-        return delivery_plan(self.c.config,h,kind,m,available)
+        return delivery_plan(self.c.config,h,kind,m,available,resolution)
 
     def record(self,h,kind,plan):
         key=(h["id"],kind)

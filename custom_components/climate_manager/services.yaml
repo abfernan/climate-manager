@@ -184,6 +184,51 @@ schedule_homecoming:
           min: 0
           max: 4102444800
           mode: box
+    special_id:
+      description: Optional Active-eligible Special Schedule to activate at recovery start.
+      selector:
+        text:
+    end:
+      description: Expiry as Unix seconds; required when a Special Schedule is supplied.
+      selector:
+        number:
+          min: 0
+          max: 4102444800
+          mode: box
 reconcile:
   name: Reconcile
   description: Explicitly clear command-failure holds and evaluate policy again.
+evaluate_now:
+  name: Evaluate now
+  description: Re-evaluate current policy without resetting command failure holds or overrides.
+retry_failed_commands:
+  name: Retry failed commands
+  description: Explicitly reset bounded retry state for failed commands; pending commands are not interrupted.
+  fields:
+    entity_id:
+      description: Optional climate head. Omit to retry all failed heads.
+      selector:
+        entity:
+          filter:
+            domain: climate
+resume_all_schedules:
+  name: Resume all schedules
+  description: Clear manual overrides and recovery clocks, retry held commands, and re-evaluate. Special Schedules remain active.
+deactivate_all_schedules:
+  name: Deactivate all Special Schedules
+  description: Cancel all active or scheduled temporary activations.
+extend_special_schedule:
+  name: Extend Special Schedule
+  description: Extend a finite, unexpired Special Schedule by the requested minutes.
+  fields:
+    special_id:
+      required: true
+      selector:
+        text:
+    duration_minutes:
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 525600
+          mode: box

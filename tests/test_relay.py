@@ -68,6 +68,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             hass=SimpleNamespace(services=Services(),async_create_task=staticmethod(asyncio.create_task))
             def __init__(self):self.m=measurement()
             def find_head(self,id):return h if id==h["id"] else None
+            def resolve_push(self,head,kind):return head[kind+"_push_action"],True,None
             def measurement(self,head,kind,pref,now):return self.m if kind=="temperature" else measurement(value=42,kind=kind)
         f=Fake();relay=SensorRelay(f)
         relay.kick();await asyncio.gather(*list(relay.tasks.values()))

@@ -214,6 +214,12 @@ class Telemetry:
                     "expected_intervals":expected*len(ids),"per_pump":per_pump}
         finally: db.close()
 
+    def pump_detail(self,pump_id,start,end,reference_f=4):
+        from .analytics import pump_detail
+        db=self.connect()
+        try:return pump_detail(db,pump_id,start,end,reference_f)
+        finally:db.close()
+
     def history(self,days=1,limit=200):
         db=self.connect()
         try:

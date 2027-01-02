@@ -1,7 +1,7 @@
 {
   "domain": "climate_manager",
   "name": "Climate Manager",
-  "version": "0.3.2",
+  "version": "0.5.1",
   "config_flow": true,
   "dependencies": [
     "frontend",

@@ -1,3 +1,29 @@
+# 0.5.1 — Illustrated user guide
+
+- Searchable Help chapters with numbered, read-only examples rendered by the same components as the live panel.
+- Explain possible statuses, calculations, recovery and confirmation, telemetry, Special Schedules, and equipment configuration.
+- Complete grouped settings reference with allowed ranges and release defaults.
+- No changes to controller behavior, configuration schema, or stored household data.
+
+# 0.5.0 — Confirmed recovery, Special Schedules & heat-pump inspection
+
+- Adjustable 0.6°F command acknowledgement tolerance with independent write deadband. An unchanged prior setpoint cannot confirm an intended small adjustment.
+- Configurable confirmation timeout, bounded retries, cooldown batches, independent group/head spacing, and conservative manual-override echo guard. Explicit retries and resume actions are separate from Evaluate now.
+- Preserve recovery clocks on configuration edits; configurable interval/temperature/either/both advancement, rounded equipment setpoints, next-step eligibility and acknowledgement history.
+- Special Schedule groups, expiry preview, future activation, explicit expiry, extensions, bulk deactivation, and Homecoming arrival/lead-time options with an optional temporary comfort plan.
+- Historical per-pump watts, active count, outside temperature, head activity/temperature/setpoint, mode-aware temperature deficit, capacity-weighted proxy, stable-interval demand scatter, count summaries and CSV export.
+- Read-only per-head HA policy status sensor for dashboard templates. Existing sensor mapping, ESPHome delivery, configuration, telemetry and entity IDs retained.
+- No compressor mode changes, demand limiting or automatic efficiency optimization; no real Home Assistant instance used in testing.
+
+# 0.4.0 — Device-aware delivery and staged mapping consolidation
+
+- Resolve ESPHome node identity from the climate entity's config entry and live device information; auto-discover its report actions and restrict choices to that device. Backend fails closed on wrong or ambiguous ownership.
+- Show and explicitly change the associated temperature source selector; internal fallback and API status are visible in Equipment and Overview.
+- Show automatically resolved physical mappings, and import missing legacy alias mappings into the saved configuration without overwriting explicit choices.
+- Opt-in exact conventional numeric alias IDs, with ownership collision checks and staged migration preview. No automatic deletion of old entities or integration; manual cutover and rollback documented.
+- Add version-specific panel element registration to reduce stale frontend conflicts.
+- No policy or firmware contract changes; unit and frontend callback regression coverage. Live HA cutover is not yet tested.
+
 # 0.3.2 — Numeric ESPHome delivery
 
 - Opt-in verified numeric temperature and humidity actions, periodic or on report.

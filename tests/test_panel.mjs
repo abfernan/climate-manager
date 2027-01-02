@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
 class Element {
- constructor(tag="root"){this.tag=tag;this.children=[];this.dataset={};this.attributes={};this.classList={add(){}};this.value="";this.checked=false;this.disabled=false;this.isConnected=true;}
+ constructor(tag="root"){this.tag=tag;this.children=[];this.dataset={};this.attributes={};this.style={};this.classList={add(){}};this.value="";this.checked=false;this.disabled=false;this.isConnected=true;}
  append(...children){this.children.push(...children);}
  replaceChildren(...children){this.children=children;}
  setAttribute(k,v){this.attributes[k]=String(v);}
@@ -15,7 +15,7 @@ class Element {
  attachShadow(){return this.shadowRoot=new Element();}
 }
 let Panel;
-const context=vm.createContext({HTMLElement:Element,document:{createElement:t=>new Element(t)},customElements:{get(){return null},define(_,v){Panel=v}},console,setInterval,clearInterval});
+const context=vm.createContext({HTMLElement:Element,document:{createElement:t=>new Element(t),createElementNS:(ns,t)=>{const e=new Element(t);e.namespaceURI=ns;return e;}},customElements:{get(){return null},define(_,v){Panel=v}},console,setInterval,clearInterval});
 vm.runInContext(fs.readFileSync(new URL("../custom_components/climate_manager/frontend/panel.js",import.meta.url),"utf8"),context);
 const p=new Panel(); delete p.value; p.render=()=>{}; p.loadEnergy=()=>{};
 const head=(id,room)=>({id,name:room,entity_id:"climate."+id,pump:"",floor:"",area_id:"",profile:"pr"});
@@ -122,3 +122,34 @@ assert.ok(walk(sensorView).find(e=>e.textContent==="75.0 min"));
 const toggleIssues=walk(sensorView).find(e=>e.type==="checkbox");toggleIssues.checked=true;toggleIssues.onchange();
 assert.equal(walk(sensorView).some(e=>e.textContent==="Unassigned"),false);
 console.log("Sensors tab regression passed: unassigned devices, effective limits, actual report status and attention filter.");
+
+// Device-scoped action choices and visible automatic physical mappings.
+const head3={id:"guest",name:"Guest",entity_id:"climate.guest",profile:"pr",pump:"",enabled:false,temperature_entity:"",humidity_entity:"",temperature_push_action:"auto",humidity_push_action:"auto",sensor_push_enabled:true};
+const config3={...config,heads:[head3],settings:{sensor_push_master:true}};
+const inv3=[...inventory.map(e=>({...e,area:e.area_id||""})),{entity_id:"sensor.physical",domain:"sensor",name:"Physical Room",device_class:"temperature",unit:"°F"}];
+const review={heads:{guest:{temperature:{alias:"sensor.guest_remote_temperature",legacy_source:"sensor.physical",claim:"conflict"},humidity:{alias:"sensor.guest_remote_humidity",legacy_source:"sensor.physical_humidity",claim:"conflict"}}},unmatched:[]};
+p.accept({config:config3,inventory:inv3,esphome_links:{guest:{node:"guest",expected:{temperature:"esphome.guest_report_temperature",humidity:"esphome.guest_report_humidity"},available:{temperature:true,humidity:true},selector:{entity_id:"select.guest_source",selected:"Room Temperature",options:["Internal","Room Temperature","API-based Room Temperature"]},internal:"off"}},resolved_mappings:{guest:{temperature:{source_entity:"sensor.physical",age_minutes:1}}},legacy_migration:review,sensor_delivery:{guest:{temperature:{status:"delivering"}}},status:{}},true);
+const recorded=new Map();p.field=(parent,label,value,cb,opts)=>recorded.set(label,{value,cb,opts});p.selectMulti=()=>{};p.overrides=()=>{};
+p.headFields(new Element(),p.draft.heads[0]);
+assert(recorded.get("Temperature report action").opts.options.some(o=>o.value==="auto"));
+assert(recorded.get("Temperature report action").opts.options.some(o=>o.value==="esphome.guest_report_temperature"));
+assert(!recorded.get("Temperature report action").opts.options.some(o=>o.value==="esphome.other_report_temperature"));
+assert.match(recorded.get("Physical room temperature").opts.options[0].label,/Automatic · Physical Room/);
+assert.equal(recorded.get("Temperature source on device").value,"Room Temperature");
+assert.equal(recorded.get("Temperature source on device").opts.noDirty,true);
+recorded.get("Physical room temperature").cb("sensor.physical");assert.equal(p.draft.heads[0].temperature_entity,"sensor.physical");
+console.log("Device delivery regression passed: scope, automatic mapping label, direct device selector.");
+
+// Detail inspection identifies historical membership, missing readings and exact event reason.
+const chartPanel=new Panel();chartPanel.analysisPump="pump1";chartPanel.analysisPeriod="today";chartPanel.updateActivityAnalysis=()=>{};
+chartPanel.detail={pump:"pump1",period:"today",value:{heads:{one:"Family Room"},reference_f:4,by_active_count:[{count:1,intervals:1,avg_w:1200,energy_kwh:.1}],points:[
+ {ts:100,power_w:1400,interval_w:null,outdoor_f:40,active_count:1,combined_deficit_f:2,active_deficit_f:2,heads:{one:{action:"heating",activity:"active",room_f:66,setpoint_f:68,policy_f:72}}},
+ {ts:400,power_w:1000,interval_w:1200,outdoor_f:41,active_count:1,combined_deficit_f:3,active_deficit_f:3,demand_index:75,stable:true,heads:{one:{action:"heating",activity:"active",room_f:67,setpoint_f:70,policy_f:72}}},
+ {ts:700,power_w:null,interval_w:null,outdoor_f:41,active_count:null,heads:{}}],events:[{ts:130,head:"one",name:"Family Room",event_type:"confirmed",trigger:"interval_elapsed",expected_f:70,reported_f:69.5}]}};
+const inspection=new Element();chartPanel.pumpDetail(inspection);
+assert(walk(inspection).some(e=>e.textContent==="Family Room · temperatures"));
+assert(walk(inspection).some(e=>e.textContent==="Interval Elapsed"));
+assert(walk(inspection).some(e=>e.textContent==="69.5°F"||e.textContent==="70.0°F → 69.5°F"));
+assert(walk(inspection).some(e=>e.textContent==="Average power vs combined temperature deficit"));
+assert(walk(inspection).some(e=>e.textContent==="Capacity-weighted demand index"));
+console.log("Recovery inspection regression passed: graphs, historical head identity, rounded temperature, trigger timeline and weighted index.");
